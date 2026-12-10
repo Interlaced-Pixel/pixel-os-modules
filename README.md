@@ -1,25 +1,17 @@
-# Pixel OS Portable Modules Repository
+# Pixel OS Portable Modules
+The public module catalog for Pixel OS. Anyone can browse or download these ABI 2 packages. You do not need a GitHub account to sync or install them on your own Pixel OS device.
 
-Private GitHub repository for `pxpkg` (the Pixel OS Linux-style package manager).
+## Sync and install
+On the computer where your Pixel OS tools are installed, run:
 
-## Directory Layout
+    python3 tools/pxpkg_tui.py --host <device-hostname-or-ip> --user <owner-user> --known-hosts <your-device-known-hosts> --sync-only
 
-Each portable module lives in its own self-contained folder under `packages/<id>/`:
+The tool fetches the public index over HTTPS, checks each source SHA-256, then sends records over your owner-key SSH connection. If dialing an IP rather than the hostname supplied during provisioning, add the matching `--host-key-alias`. Install a package from the Pi's owner SSH console with `pxpkg install <id>`. The public catalog grants no access to a device.
 
-- `manifest.json` — package metadata (`id`, `version`, `category`, `description`, `depends`, `grants`)
-- `module.pxsrc` — ABI 2 template source (max 127 bytes, SHA-256 verified on install)
-- `config.conf` — default `key=value` settings installed into `/opt/modules/<id>/config.conf` (preserved across upgrades)
+## Package layout
+- `packages/<id>/manifest.json` contains package metadata, dependencies and ABI capability grants.
+- `module.pxsrc` is the ABI 2 template source.
+- `config.conf` contains example defaults, not secrets.
+- `index.json` and `index.conf` are generated. `python3 scripts/repo_build.py --check` validates the modules and refreshes both indexes. GitHub Actions rebuilds the indexes after package changes.
 
-## Automated Indexing (GitHub Actions)
-
-Whenever you push changes to `packages/` on `main`, `.github/workflows/build-repo.yml` runs `scripts/repo_build.py --check` to validate every manifest, compute SHA-256 digests, and regenerate:
-
-- `index.json` — human-readable package metadata
-- `index.conf` — pipe-delimited index consumed by the Mac's owner-key SSH sync helper; includes a SHA-256 for each source payload
-
-## Adding a New Module
-
-1. Create `packages/<id>/manifest.json`, `packages/<id>/module.pxsrc`, and `packages/<id>/config.conf`.
-2. Run `python3 scripts/repo_build.py --check` locally to verify schema, capability grants, and dependency references.
-3. Commit and push to your private GitHub repository.
-4. On the Mac, sign into GitHub CLI and run `python3 tools/pxpkg_tui.py --sync-only` from the Pixel OS checkout. It fetches over HTTPS and sends verified records to the Pi over owner-key SSH. Start the TUI without `--sync-only` to manage packages. The Pi’s LAN dashboard shows the catalog without storing GitHub credentials.
+Never commit Wi-Fi credentials, SSH private keys, access tokens, or personalized disk images here.

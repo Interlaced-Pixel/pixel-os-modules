@@ -1,0 +1,13 @@
+{
+  "id": "torwatch",
+  "version": "1.0.0",
+  "category": "security",
+  "depends": [
+    "netmon"
+  ],
+  "grants": [
+    "log.write",
+    "net.read"
+  ],
+  "description": "Tor VPN interface watcher and status event reporter"
+}

@@ -1,0 +1,35 @@
+name: Build Pixel OS Module Repository
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'packages/**'
+      - 'scripts/repo_build.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-index:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate packages and rebuild repo index
+        run: python3 scripts/repo_build.py --check
+
+      - name: Commit updated index files
+        run: |
+          git config user.name "pixel-repo-bot"
+          git config user.email "bot@pixel-os.local"
+          git add index.json index.conf
+          git diff --cached --quiet || git commit -m "chore: rebuild pxpkg repository index"
+          git push

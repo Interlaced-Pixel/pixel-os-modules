@@ -1,0 +1,12 @@
+{
+  "id": "healthcheck",
+  "version": "1.1.0",
+  "category": "monitoring",
+  "depends": [],
+  "grants": [
+    "sys.read",
+    "timer",
+    "log.write"
+  ],
+  "description": "System uptime, board, and release health probe"
+}

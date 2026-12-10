@@ -1,0 +1,14 @@
+{
+  "id": "uptime_beacon",
+  "version": "1.0.1",
+  "category": "monitoring",
+  "depends": [
+    "healthcheck"
+  ],
+  "grants": [
+    "sys.read",
+    "timer",
+    "log.write"
+  ],
+  "description": "Periodic heartbeat logger for headless uptime tracking"
+}

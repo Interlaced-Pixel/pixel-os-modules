@@ -1,0 +1,11 @@
+{
+  "id": "netmon",
+  "version": "1.2.0",
+  "category": "networking",
+  "depends": [],
+  "grants": [
+    "sys.read",
+    "net.read"
+  ],
+  "description": "Live network interface and IP monitor command"
+}

@@ -1,0 +1,11 @@
+{
+  "id": "motd",
+  "version": "1.0.0",
+  "category": "system",
+  "depends": [],
+  "grants": [
+    "sys.read",
+    "storage.private"
+  ],
+  "description": "Customizable system banner backed by private module config"
+}

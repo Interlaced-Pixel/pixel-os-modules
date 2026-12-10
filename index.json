@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "abi": 2,
+  "packages": [
+    {
+      "id": "audit_lite",
+      "version": "1.0.0",
+      "category": "security",
+      "description": "Quick release, network, and config state audit snapshot",
+      "depends": [],
+      "grants": [
+        "sys.read",
+        "net.read",
+        "storage.private"
+      ],
+      "grants_mask": 25,
+      "source": "audit: rel=$release net=$network ip=$ip cfg=$data",
+      "default_config": "profile=strict\nlog_audit=true",
+      "sha256": "ed10ca4438b3f2d9c9549a8302aad56c6d80787099be2b2abebfefc5c3363c24",
+      "portable_dir": "/opt/modules/audit_lite"
+    },
+    {
+      "id": "healthcheck",
+      "version": "1.1.0",
+      "category": "monitoring",
+      "description": "System uptime, board, and release health probe",
+      "depends": [],
+      "grants": [
+        "sys.read",
+        "timer",
+        "log.write"
+      ],
+      "grants_mask": 7,
+      "source": "health: ok board=$board rel=$release up=$uptime",
+      "default_config": "interval=300\nwarn_temp_c=75",
+      "sha256": "5ed8e132947cd043a1d56ff8059f636aaf01d4d3b43336ac32468555a508bf20",
+      "portable_dir": "/opt/modules/healthcheck"
+    },
+    {
+      "id": "motd",
+      "version": "1.0.0",
+      "category": "system",
+      "description": "Customizable system banner backed by private module config",
+      "depends": [],
+      "grants": [
+        "sys.read",
+        "storage.private"
+      ],
+      "grants_mask": 17,
+      "source": "Pixel OS $release on $board (up $uptime) :: $data",
+      "default_config": "banner=Welcome to Pixel OS\nshow_uptime=true",
+      "sha256": "bd6849d656b5b6b9c0154e5622d69499a5bead4cde86870a91059323c6cdca83",
+      "portable_dir": "/opt/modules/motd"
+    },
+    {
+      "id": "netmon",
+      "version": "1.2.0",
+      "category": "networking",
+      "description": "Live network interface and IP monitor command",
+      "depends": [],
+      "grants": [
+        "sys.read",
+        "net.read"
+      ],
+      "grants_mask": 9,
+      "source": "netmon: iface=$network ip=$ip board=$board rel=$release",
+      "default_config": "interval=60\nalert_on_down=true",
+      "sha256": "ad9dd15f802ef48b5c5faefdbf9628a0f4b138ca80e6ea29fb6f24438e5136d7",
+      "portable_dir": "/opt/modules/netmon"
+    },
+    {
+      "id": "torwatch",
+      "version": "1.0.0",
+      "category": "security",
+      "description": "Tor VPN interface watcher and status event reporter",
+      "depends": [
+        "netmon"
+      ],
+      "grants": [
+        "log.write",
+        "net.read"
+      ],
+      "grants_mask": 12,
+      "source": "torwatch: iface=$network ip=$ip event=$event",
+      "default_config": "require_tor=true\nstrict_dns=true",
+      "sha256": "5f5ab1b26eae5439b3144d2b28442155ecbc2fab714f47dcb9064aa10cb522d6",
+      "portable_dir": "/opt/modules/torwatch"
+    },
+    {
+      "id": "uptime_beacon",
+      "version": "1.0.1",
+      "category": "monitoring",
+      "description": "Periodic heartbeat logger for headless uptime tracking",
+      "depends": [
+        "healthcheck"
+      ],
+      "grants": [
+        "sys.read",
+        "timer",
+        "log.write"
+      ],
+      "grants_mask": 7,
+      "source": "beacon: alive rel=$release up=$uptime",
+      "default_config": "period_sec=120\nchannel=syslog",
+      "sha256": "b26883d3a48da01a9bb26e58b949dd041434e4ca806f7f778cb46b8962ec2b11",
+      "portable_dir": "/opt/modules/uptime_beacon"
+    }
+  ]
+}

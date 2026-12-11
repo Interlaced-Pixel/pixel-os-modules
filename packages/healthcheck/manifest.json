@@ -1,12 +1,8 @@
 {
   "id": "healthcheck",
-  "version": "1.1.0",
-  "category": "monitoring",
+  "version": "1.0.0",
+  "category": "system",
+  "description": "CPU temperature, heap & system health monitor",
   "depends": [],
-  "grants": [
-    "sys.read",
-    "timer",
-    "log.write"
-  ],
-  "description": "System uptime, board, and release health probe"
+  "src": "src/healthcheck.cpp"
 }

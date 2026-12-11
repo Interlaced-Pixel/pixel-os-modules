@@ -2,10 +2,7 @@
   "id": "motd",
   "version": "1.0.0",
   "category": "system",
+  "description": "Dynamic Message-of-the-Day banner module",
   "depends": [],
-  "grants": [
-    "sys.read",
-    "storage.private"
-  ],
-  "description": "Customizable system banner backed by private module config"
+  "src": "src/motd.c"
 }

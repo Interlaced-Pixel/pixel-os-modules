@@ -1,11 +1,8 @@
 {
   "id": "netmon",
-  "version": "1.2.0",
-  "category": "networking",
+  "version": "1.0.0",
+  "category": "network",
+  "description": "Live network interface, link & DNS monitor",
   "depends": [],
-  "grants": [
-    "sys.read",
-    "net.read"
-  ],
-  "description": "Live network interface and IP monitor command"
+  "src": "src/netmon.cpp"
 }

@@ -1,14 +1,8 @@
 {
   "id": "uptime_beacon",
-  "version": "1.0.1",
-  "category": "monitoring",
-  "depends": [
-    "healthcheck"
-  ],
-  "grants": [
-    "sys.read",
-    "timer",
-    "log.write"
-  ],
-  "description": "Periodic heartbeat logger for headless uptime tracking"
+  "version": "1.0.0",
+  "category": "telemetry",
+  "description": "Periodic uptime heartbeat beacon writing /tmp/beacon.state",
+  "depends": [],
+  "src": "src/beacon.c"
 }

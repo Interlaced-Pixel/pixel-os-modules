@@ -1,0 +1,8 @@
+{
+  "id": "tor",
+  "version": "1.0.0",
+  "category": "network",
+  "description": "Standalone Tor OR v3/v4 3-hop ntor client & SOCKS5 proxy module",
+  "depends": [],
+  "src": "src/tor.cpp"
+}

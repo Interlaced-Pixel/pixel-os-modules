@@ -1,1 +1,0 @@
-netmon: iface=$network ip=$ip board=$board rel=$release

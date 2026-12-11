@@ -2,11 +2,7 @@
   "id": "audit_lite",
   "version": "1.0.0",
   "category": "security",
+  "description": "Lightweight VFS, SSH key & module security auditor",
   "depends": [],
-  "grants": [
-    "sys.read",
-    "net.read",
-    "storage.private"
-  ],
-  "description": "Quick release, network, and config state audit snapshot"
+  "src": "src/audit.cpp"
 }

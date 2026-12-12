@@ -92,11 +92,20 @@ struct StreamSlot {
     bool active;
     bool connected;
     bool eof;
+    bool is_wg;
     uint16_t stream_id;
     int client_sock;
     int recv_window;
     int send_window;
     char target[128];
+    // WireGuard virtual TCP state
+    int wg_peer_idx;
+    uint8_t cli_ip[4];
+    uint8_t srv_ip[4];
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint32_t cli_seq;
+    uint32_t srv_seq;
 };
 
 struct TorState {
@@ -138,6 +147,15 @@ struct TorState {
 
     StreamSlot streams[MaxStreams];
     uint16_t next_stream_id;
+
+    // WireGuard VPN (:51820)
+    int wg_udp;
+    uint16_t wg_port;
+    volatile bool wg_alive;
+    uint8_t wg_priv[32];
+    uint8_t wg_pub[32];
+    uint64_t wg_rx_bytes;
+    uint64_t wg_tx_bytes;
 };
 
 static TorState g_tor;
@@ -216,6 +234,296 @@ static void hex_encode(const uint8_t *in, unsigned len, char *out) {
         out[i * 2 + 1] = hx[in[i] & 0xF];
     }
     out[len * 2] = 0;
+}
+
+static void b64_encode(const uint8_t *in, unsigned len, char *out) {
+    static const char tb[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned j = 0;
+    for (unsigned i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) |
+                     ((i + 1 < len ? (uint32_t)in[i + 1] : 0u) << 8) |
+                     (i + 2 < len ? (uint32_t)in[i + 2] : 0u);
+        out[j++] = tb[(v >> 18) & 63];
+        out[j++] = tb[(v >> 12) & 63];
+        out[j++] = (i + 1 < len) ? tb[(v >> 6) & 63] : '=';
+        out[j++] = (i + 2 < len) ? tb[v & 63] : '=';
+    }
+    out[j] = 0;
+}
+
+// --- WireGuard Crypto (BLAKE2s + ChaCha20-Poly1305) ---
+
+static uint32_t ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static uint32_t rol32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+static uint32_t rd32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd64_le(const uint8_t *p) {
+    return (uint64_t)rd32_le(p) | ((uint64_t)rd32_le(p + 4) << 32);
+}
+static void wr32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void wr64_le(uint8_t *p, uint64_t v) {
+    wr32_le(p, (uint32_t)v); wr32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+struct Blake2sCtx {
+    uint32_t h[8];
+    uint32_t t[2];
+    uint8_t buf[64];
+    unsigned c;
+    unsigned outlen;
+};
+
+static void blake2s_compress(Blake2sCtx *S, bool last) {
+    static const uint32_t iv[8] = {
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+    };
+    static const uint8_t sig[10][16] = {
+        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},{14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3},
+        {11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4},{7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8},
+        {9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13},{2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9},
+        {12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11},{13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10},
+        {6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5},{10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0}
+    };
+    uint32_t v[16], m[16];
+    for (int i = 0; i < 8; ++i) { v[i] = S->h[i]; v[i + 8] = iv[i]; }
+    v[12] ^= S->t[0]; v[13] ^= S->t[1];
+    if (last) v[14] = ~v[14];
+    for (int i = 0; i < 16; ++i) m[i] = rd32_le(S->buf + i * 4);
+    auto G = [&](int a, int b, int c, int d, uint32_t x, uint32_t y) {
+        v[a] += v[b] + x; v[d] = ror32(v[d] ^ v[a], 16);
+        v[c] += v[d];     v[b] = ror32(v[b] ^ v[c], 12);
+        v[a] += v[b] + y; v[d] = ror32(v[d] ^ v[a], 8);
+        v[c] += v[d];     v[b] = ror32(v[b] ^ v[c], 7);
+    };
+    for (int r = 0; r < 10; ++r) {
+        G(0,4,8,12,  m[sig[r][0]],  m[sig[r][1]]);  G(1,5,9,13,  m[sig[r][2]],  m[sig[r][3]]);
+        G(2,6,10,14, m[sig[r][4]],  m[sig[r][5]]);  G(3,7,11,15, m[sig[r][6]],  m[sig[r][7]]);
+        G(0,5,10,15, m[sig[r][8]],  m[sig[r][9]]);  G(1,6,11,12, m[sig[r][10]], m[sig[r][11]]);
+        G(2,7,8,13,  m[sig[r][12]], m[sig[r][13]]); G(3,4,9,14,  m[sig[r][14]], m[sig[r][15]]);
+    }
+    for (int i = 0; i < 8; ++i) S->h[i] ^= v[i] ^ v[i + 8];
+}
+
+static void blake2s_init(Blake2sCtx *S, unsigned outlen, const void *key, unsigned keylen) {
+    static const uint32_t iv[8] = {
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+    };
+    memset(S, 0, sizeof(*S));
+    S->outlen = outlen;
+    for (int i = 0; i < 8; ++i) S->h[i] = iv[i];
+    S->h[0] ^= 0x01010000u ^ (keylen << 8) ^ outlen;
+    if (keylen > 0) {
+        memcpy(S->buf, key, keylen);
+        S->c = 64;
+    }
+}
+
+static void blake2s_update(Blake2sCtx *S, const void *in, unsigned inlen) {
+    const uint8_t *p = (const uint8_t *)in;
+    for (unsigned i = 0; i < inlen; ++i) {
+        if (S->c == 64) {
+            S->t[0] += 64;
+            if (S->t[0] < 64) S->t[1]++;
+            blake2s_compress(S, false);
+            S->c = 0;
+        }
+        S->buf[S->c++] = p[i];
+    }
+}
+
+static void blake2s_final(Blake2sCtx *S, uint8_t *out) {
+    S->t[0] += S->c;
+    if (S->t[0] < S->c) S->t[1]++;
+    while (S->c < 64) S->buf[S->c++] = 0;
+    blake2s_compress(S, true);
+    uint8_t tmp[32];
+    for (int i = 0; i < 8; ++i) wr32_le(tmp + i * 4, S->h[i]);
+    memcpy(out, tmp, S->outlen);
+}
+
+static void blake2s(const void *in, unsigned len, uint8_t *out, unsigned outlen = 32, const void *key = nullptr, unsigned keylen = 0) {
+    Blake2sCtx S;
+    blake2s_init(&S, outlen, key, keylen);
+    if (in && len) blake2s_update(&S, in, len);
+    blake2s_final(&S, out);
+}
+
+static void hmac_blake2s(const uint8_t *key, unsigned klen, const uint8_t *d, unsigned dlen, uint8_t out[32]) {
+    uint8_t k[64]{};
+    if (klen > 64) blake2s(key, klen, k, 32);
+    else memcpy(k, key, klen);
+    uint8_t pad[64];
+    for (int i = 0; i < 64; ++i) pad[i] = k[i] ^ 0x36;
+    Blake2sCtx S;
+    blake2s_init(&S, 32, nullptr, 0);
+    blake2s_update(&S, pad, 64);
+    if (d && dlen) blake2s_update(&S, d, dlen);
+    uint8_t inner[32];
+    blake2s_final(&S, inner);
+    for (int i = 0; i < 64; ++i) pad[i] = k[i] ^ 0x5c;
+    blake2s_init(&S, 32, nullptr, 0);
+    blake2s_update(&S, pad, 64);
+    blake2s_update(&S, inner, 32);
+    blake2s_final(&S, out);
+}
+
+static void wg_kdf(const uint8_t c[32], const uint8_t *in, unsigned inlen, uint8_t *t1, uint8_t *t2, uint8_t *t3) {
+    uint8_t prk[32];
+    hmac_blake2s(c, 32, in, inlen, prk);
+    uint8_t b1 = 1;
+    hmac_blake2s(prk, 32, &b1, 1, t1);
+    if (t2) {
+        uint8_t m2[33]; memcpy(m2, t1, 32); m2[32] = 2;
+        hmac_blake2s(prk, 32, m2, 33, t2);
+        if (t3) {
+            uint8_t m3[33]; memcpy(m3, t2, 32); m3[32] = 3;
+            hmac_blake2s(prk, 32, m3, 33, t3);
+        }
+    }
+}
+
+static void chacha20_block(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12], uint8_t out[64]) {
+    uint32_t st[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        rd32_le(key), rd32_le(key + 4), rd32_le(key + 8), rd32_le(key + 12),
+        rd32_le(key + 16), rd32_le(key + 20), rd32_le(key + 24), rd32_le(key + 28),
+        ctr, rd32_le(nonce), rd32_le(nonce + 4), rd32_le(nonce + 8)
+    };
+    uint32_t x[16];
+    memcpy(x, st, sizeof(x));
+    auto QR = [&](int a, int b, int c, int d) {
+        x[a] += x[b]; x[d] = rol32(x[d] ^ x[a], 16);
+        x[c] += x[d]; x[b] = rol32(x[b] ^ x[c], 12);
+        x[a] += x[b]; x[d] = rol32(x[d] ^ x[a], 8);
+        x[c] += x[d]; x[b] = rol32(x[b] ^ x[c], 7);
+    };
+    for (int i = 0; i < 10; ++i) {
+        QR(0,4,8,12); QR(1,5,9,13); QR(2,6,10,14); QR(3,7,11,15);
+        QR(0,5,10,15); QR(1,6,11,12); QR(2,7,8,13); QR(3,4,9,14);
+    }
+    for (int i = 0; i < 16; ++i) wr32_le(out + i * 4, x[i] + st[i]);
+}
+
+static void chacha20_xor(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12], const uint8_t *in, uint8_t *out, unsigned len) {
+    uint8_t blk[64];
+    for (unsigned off = 0; off < len; off += 64, ++ctr) {
+        chacha20_block(key, ctr, nonce, blk);
+        unsigned take = (len - off) < 64 ? (len - off) : 64;
+        for (unsigned i = 0; i < take; ++i) out[off + i] = in[off + i] ^ blk[i];
+    }
+}
+
+static void poly1305_mac(const uint8_t key[32], const uint8_t *aad, unsigned alen,
+                         const uint8_t *ct, unsigned clen, uint8_t tag[16]) {
+    uint32_t r0 = rd32_le(key)      & 0x0fffffffu;
+    uint32_t r1 = rd32_le(key + 4)  & 0x0ffffffcu;
+    uint32_t r2 = rd32_le(key + 8)  & 0x0ffffffcu;
+    uint32_t r3 = rd32_le(key + 12) & 0x0ffffffcu;
+    uint64_t h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
+    uint64_t s1 = r1 * 5ULL, s2 = r2 * 5ULL, s3 = r3 * 5ULL;
+    auto block = [&](const uint8_t *b, unsigned n, bool pad1) {
+        uint8_t tmp[16]{};
+        memcpy(tmp, b, n);
+        if (n < 16 && pad1) tmp[n] = 1;
+        h0 += rd32_le(tmp) & 0x3ffffffu;
+        h1 += (rd32_le(tmp + 3) >> 2) & 0x3ffffffu;
+        h2 += (rd32_le(tmp + 6) >> 4) & 0x3ffffffu;
+        h3 += (rd32_le(tmp + 9) >> 6) & 0x3ffffffu;
+        h4 += (rd32_le(tmp + 12) >> 8) | ((n == 16 || !pad1) ? (1u << 24) : 0u);
+        (void)s1; (void)s2; (void)s3; (void)r0;
+    };
+    (void)block;
+    // Use 32-bit 5-limb Poly1305 (26-bit limbs)
+    uint32_t pr0 = rd32_le(key) & 0x3ffffffu;
+    uint32_t pr1 = (rd32_le(key + 3) >> 2) & 0x3ffff03u;
+    uint32_t pr2 = (rd32_le(key + 6) >> 4) & 0x3ffc0ffu;
+    uint32_t pr3 = (rd32_le(key + 9) >> 6) & 0x3f03fffu;
+    uint32_t pr4 = (rd32_le(key + 12) >> 8) & 0x00fffffu;
+    uint32_t ps1 = pr1 * 5u, ps2 = pr2 * 5u, ps3 = pr3 * 5u, ps4 = pr4 * 5u;
+    h0 = h1 = h2 = h3 = h4 = 0;
+    auto feed = [&](const uint8_t *p, unsigned len) {
+        for (unsigned off = 0; off < len; off += 16) {
+            uint8_t blk[17]{};
+            unsigned take = (len - off) < 16 ? (len - off) : 16;
+            memcpy(blk, p + off, take);
+            blk[take] = 1;
+            h0 += rd32_le(blk) & 0x3ffffffu;
+            h1 += (rd32_le(blk + 3) >> 2) & 0x3ffffffu;
+            h2 += (rd32_le(blk + 6) >> 4) & 0x3ffffffu;
+            h3 += (rd32_le(blk + 9) >> 6) & 0x3ffffffu;
+            h4 += (rd32_le(blk + 12) >> 8) | ((uint32_t)blk[16] << 24);
+            uint64_t d0 = h0*pr0 + h1*ps4 + h2*ps3 + h3*ps2 + h4*ps1;
+            uint64_t d1 = h0*pr1 + h1*pr0 + h2*ps4 + h3*ps3 + h4*ps2;
+            uint64_t d2 = h0*pr2 + h1*pr1 + h2*pr0 + h3*ps4 + h4*ps3;
+            uint64_t d3 = h0*pr3 + h1*pr2 + h2*pr1 + h3*pr0 + h4*ps4;
+            uint64_t d4 = h0*pr4 + h1*pr3 + h2*pr2 + h3*pr1 + h4*pr0;
+            uint64_t c = d0 >> 26; h0 = d0 & 0x3ffffffu; d1 += c;
+            c = d1 >> 26; h1 = d1 & 0x3ffffffu; d2 += c;
+            c = d2 >> 26; h2 = d2 & 0x3ffffffu; d3 += c;
+            c = d3 >> 26; h3 = d3 & 0x3ffffffu; d4 += c;
+            c = d4 >> 26; h4 = d4 & 0x3ffffffu; h0 += c * 5u;
+            c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+        }
+    };
+    auto pad16 = [&](unsigned len) {
+        uint8_t z[16]{};
+        if (len & 15u) feed(z, 16u - (len & 15u));
+    };
+    if (alen) { feed(aad, alen); pad16(alen); }
+    if (clen) { feed(ct, clen); pad16(clen); }
+    uint8_t lens[16];
+    wr64_le(lens, alen); wr64_le(lens + 8, clen);
+    feed(lens, 16);
+
+    uint64_t c = h1 >> 26; h1 &= 0x3ffffffu; h2 += c;
+    c = h2 >> 26; h2 &= 0x3ffffffu; h3 += c;
+    c = h3 >> 26; h3 &= 0x3ffffffu; h4 += c;
+    c = h4 >> 26; h4 &= 0x3ffffffu; h0 += c * 5u;
+    c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
+    uint64_t g0 = h0 + 5u; c = g0 >> 26; g0 &= 0x3ffffffu;
+    uint64_t g1 = h1 + c;  c = g1 >> 26; g1 &= 0x3ffffffu;
+    uint64_t g2 = h2 + c;  c = g2 >> 26; g2 &= 0x3ffffffu;
+    uint64_t g3 = h3 + c;  c = g3 >> 26; g3 &= 0x3ffffffu;
+    uint64_t g4 = h4 + c - (1ULL << 26);
+    uint64_t mask = (g4 >> 63) - 1ULL;
+    h0 = (h0 & ~mask) | (g0 & mask); h1 = (h1 & ~mask) | (g1 & mask);
+    h2 = (h2 & ~mask) | (g2 & mask); h3 = (h3 & ~mask) | (g3 & mask);
+    h4 = (h4 & ~mask) | (g4 & mask);
+    uint64_t f0 = (h0 | (h1 << 26)) + rd32_le(key + 16);
+    uint64_t f1 = ((h1 >> 6) | (h2 << 20)) + rd32_le(key + 20) + (f0 >> 32);
+    uint64_t f2 = ((h2 >> 12) | (h3 << 14)) + rd32_le(key + 24) + (f1 >> 32);
+    uint64_t f3 = ((h3 >> 18) | (h4 << 8)) + rd32_le(key + 28) + (f2 >> 32);
+    wr32_le(tag, (uint32_t)f0); wr32_le(tag + 4, (uint32_t)f1);
+    wr32_le(tag + 8, (uint32_t)f2); wr32_le(tag + 12, (uint32_t)f3);
+}
+
+static void wg_aead_encrypt(const uint8_t key[32], uint64_t counter, const uint8_t *aad, unsigned alen,
+                            const uint8_t *pt, unsigned len, uint8_t *ct_and_tag) {
+    uint8_t nonce[12]{}; wr64_le(nonce + 4, counter);
+    uint8_t poly_key[64];
+    chacha20_block(key, 0, nonce, poly_key);
+    if (len) chacha20_xor(key, 1, nonce, pt, ct_and_tag, len);
+    poly1305_mac(poly_key, aad, alen, ct_and_tag, len, ct_and_tag + len);
+}
+
+static bool wg_aead_decrypt(const uint8_t key[32], uint64_t counter, const uint8_t *aad, unsigned alen,
+                            const uint8_t *ct_and_tag, unsigned total_len, uint8_t *pt) {
+    if (total_len < 16) return false;
+    unsigned clen = total_len - 16;
+    uint8_t nonce[12]{}; wr64_le(nonce + 4, counter);
+    uint8_t poly_key[64], tag[16];
+    chacha20_block(key, 0, nonce, poly_key);
+    poly1305_mac(poly_key, aad, alen, ct_and_tag, clen, tag);
+    uint8_t diff = 0;
+    for (int i = 0; i < 16; ++i) diff |= tag[i] ^ ct_and_tag[clen + i];
+    if (diff != 0) return false;
+    if (clen) chacha20_xor(key, 1, nonce, ct_and_tag, pt, clen);
+    return true;
 }
 
 static void set_state(const char *st, const char *det, const char *err = nullptr) {
@@ -971,6 +1279,455 @@ static bool socks5_negotiate(int cli, char *out_target, unsigned cap) {
     return true;
 }
 
+// --- WireGuard Noise_IKpsk2 + L3 IPv4/TCP/DNS-over-Tor ---
+
+constexpr unsigned MaxWgPeers = 8;
+
+struct WgPeer {
+    bool used;
+    bool session_valid;
+    uint8_t pub[32];
+    uint8_t ep_ip[4];
+    uint16_t ep_port;
+    uint32_t our_idx;
+    uint32_t peer_idx;
+    uint8_t key_recv[32];
+    uint8_t key_send[32];
+    uint64_t tx_ctr;
+    uint16_t ip_id;
+};
+
+static WgPeer g_wg_peers[MaxWgPeers];
+static uint32_t g_next_wg_idx = 1;
+
+static uint16_t inet_cksum(const uint8_t *buf, unsigned len, uint32_t init_sum = 0) {
+    uint32_t sum = init_sum;
+    for (unsigned i = 0; i + 1 < len; i += 2) sum += ((uint32_t)buf[i] << 8) | buf[i + 1];
+    if (len & 1u) sum += (uint32_t)buf[len - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum);
+}
+
+static uint16_t tcp_udp_cksum(const uint8_t src[4], const uint8_t dst[4], uint8_t proto, const uint8_t *seg, unsigned len) {
+    uint32_t sum = ((uint32_t)src[0] << 8) | src[1];
+    sum += ((uint32_t)src[2] << 8) | src[3];
+    sum += ((uint32_t)dst[0] << 8) | dst[1];
+    sum += ((uint32_t)dst[2] << 8) | dst[3];
+    sum += (uint32_t)proto + len;
+    return inet_cksum(seg, len, sum);
+}
+
+static void wg_send_ip_packet(int peer_idx, const uint8_t *ip_pkt, unsigned ip_len) {
+    if (peer_idx < 0 || (unsigned)peer_idx >= MaxWgPeers) return;
+    WgPeer &p = g_wg_peers[peer_idx];
+    if (!p.used || !p.session_valid || g_tor.wg_udp < 0) return;
+
+    unsigned padded = (ip_len + 15u) & ~15u;
+    if (padded > 1440) padded = ip_len;
+    uint8_t pt[1460]{};
+    if (ip_len) memcpy(pt, ip_pkt, ip_len);
+
+    uint8_t pkt[16 + 1460 + 16]{};
+    pkt[0] = 4;
+    wr32_le(pkt + 4, p.peer_idx);
+    uint64_t ctr = p.tx_ctr++;
+    wr64_le(pkt + 8, ctr);
+    wg_aead_encrypt(p.key_send, ctr, nullptr, 0, pt, padded, pkt + 16);
+    unsigned total = 16u + padded + 16u;
+    int sent = g_tor.api->udp_sendto(g_tor.wg_udp, pkt, total, p.ep_ip, p.ep_port);
+    if (sent > 0) g_tor.wg_tx_bytes += (uint64_t)sent;
+}
+
+static void wg_send_tcp_seg(int peer_idx, const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                            uint16_t src_port, uint16_t dst_port,
+                            uint32_t seq, uint32_t ack, uint8_t flags,
+                            const uint8_t *data, unsigned dlen) {
+    if (peer_idx < 0 || (unsigned)peer_idx >= MaxWgPeers || 40 + dlen > 1420) return;
+    uint8_t pkt[1440]{};
+    pkt[0] = 0x45; pkt[1] = 0;
+    wr16(pkt + 2, (uint16_t)(40 + dlen));
+    wr16(pkt + 4, ++g_wg_peers[peer_idx].ip_id);
+    wr16(pkt + 6, 0x4000);
+    pkt[8] = 64; pkt[9] = 6;
+    memcpy(pkt + 12, src_ip, 4);
+    memcpy(pkt + 16, dst_ip, 4);
+    wr16(pkt + 10, inet_cksum(pkt, 20));
+
+    uint8_t *tcp = pkt + 20;
+    wr16(tcp, src_port);
+    wr16(tcp + 2, dst_port);
+    wr32(tcp + 4, seq);
+    wr32(tcp + 8, ack);
+    tcp[12] = 0x50; // 20-byte header
+    tcp[13] = flags;
+    wr16(tcp + 14, 32768);
+    if (data && dlen) memcpy(tcp + 20, data, dlen);
+    wr16(tcp + 16, tcp_udp_cksum(src_ip, dst_ip, 6, tcp, 20 + dlen));
+    wg_send_ip_packet(peer_idx, pkt, 40 + dlen);
+}
+
+static void wg_load_or_create_keys() {
+    char kpath[128], ppath[128];
+    snprintf(kpath, sizeof(kpath), "%s/wg.key", g_tor.mod_dir);
+    bool ok = false;
+    uint8_t raw[64]{};
+    if (g_tor.api->vfs_read(kpath, 0, raw, 64, &ok) == 64 && ok) {
+        memcpy(g_tor.wg_priv, raw, 32);
+        memcpy(g_tor.wg_pub, raw + 32, 32);
+    } else {
+        g_tor.api->x25519_keygen(g_tor.wg_priv, g_tor.wg_pub);
+        memcpy(raw, g_tor.wg_priv, 32);
+        memcpy(raw + 32, g_tor.wg_pub, 32);
+        g_tor.api->vfs_write(kpath, 0, raw, 64, true, false);
+    }
+    snprintf(ppath, sizeof(ppath), "%s/wg_peers.conf", g_tor.mod_dir);
+    uint8_t pbuf[1024]{};
+    int pn = g_tor.api->vfs_read(ppath, 0, pbuf, sizeof(pbuf) - 1, &ok);
+    if (ok && pn > 0) {
+        pbuf[pn] = 0;
+        char *cur = (char *)pbuf;
+        while (*cur) {
+            char *nl = strchr(cur, '\n');
+            if (nl) *nl = 0;
+            uint8_t pk[32]{};
+            if (b64_decode(cur, (unsigned)strlen(cur), pk, 32) == 32) {
+                for (unsigned i = 0; i < MaxWgPeers; ++i) {
+                    if (!g_wg_peers[i].used) {
+                        g_wg_peers[i].used = true;
+                        memcpy(g_wg_peers[i].pub, pk, 32);
+                        break;
+                    }
+                }
+            }
+            if (!nl) break;
+            cur = nl + 1;
+        }
+    }
+}
+
+static void wg_add_peer_pub(const uint8_t pub[32]) {
+    for (unsigned i = 0; i < MaxWgPeers; ++i) {
+        if (g_wg_peers[i].used && memcmp(g_wg_peers[i].pub, pub, 32) == 0) return;
+    }
+    for (unsigned i = 0; i < MaxWgPeers; ++i) {
+        if (!g_wg_peers[i].used) {
+            memset(&g_wg_peers[i], 0, sizeof(g_wg_peers[i]));
+            g_wg_peers[i].used = true;
+            memcpy(g_wg_peers[i].pub, pub, 32);
+            break;
+        }
+    }
+    char ppath[128];
+    snprintf(ppath, sizeof(ppath), "%s/wg_peers.conf", g_tor.mod_dir);
+    char out[600]{};
+    unsigned off = 0;
+    for (unsigned i = 0; i < MaxWgPeers; ++i) {
+        if (!g_wg_peers[i].used) continue;
+        char b64[64];
+        b64_encode(g_wg_peers[i].pub, 32, b64);
+        int n = snprintf(out + off, sizeof(out) - off, "%s\n", b64);
+        if (n > 0) off += (unsigned)n;
+    }
+    if (off) g_tor.api->vfs_write(ppath, 0, (const uint8_t *)out, off, true, false);
+}
+
+static void wg_handle_dns(int peer_idx, const uint8_t *ip_pkt, unsigned ip_len) {
+    unsigned ihl = (ip_pkt[0] & 0x0Fu) * 4u;
+    if (ip_len < ihl + 8 + 12) return;
+    const uint8_t *udp = ip_pkt + ihl;
+    uint16_t sport = rd16(udp), dport = rd16(udp + 2);
+    if (dport != 53 || g_tor.hop_count < 3) return;
+    const uint8_t *dns = udp + 8;
+    unsigned dlen = ip_len - ihl - 8;
+    if (dlen < 13) return;
+
+    char qname[128]{};
+    unsigned pos = 12, qoff = 0;
+    while (pos < dlen) {
+        uint8_t lab = dns[pos++];
+        if (lab == 0) break;
+        if (pos + lab > dlen || qoff + lab + 2 >= sizeof(qname)) return;
+        if (qoff) qname[qoff++] = '.';
+        memcpy(qname + qoff, dns + pos, lab);
+        qoff += lab;
+        pos += lab;
+    }
+    qname[qoff] = 0;
+    if (pos + 4 > dlen || !qoff) return;
+    uint16_t qtype = rd16(dns + pos);
+    unsigned qend = pos + 4;
+
+    uint8_t ans_ip[4]{};
+    bool resolved = false;
+    if (qtype == 1) {
+        g_tor.api->mutex_lock(g_tor.mtx);
+        uint16_t rsid = g_tor.next_stream_id++;
+        if (g_tor.next_stream_id == 0) g_tor.next_stream_id = 1;
+        send_relay_cell(RELAY_RESOLVE, rsid, (const uint8_t *)qname, (unsigned)strlen(qname) + 1);
+        g_tor.api->mutex_unlock(g_tor.mtx);
+
+        for (int tries = 0; tries < 25 && !g_tor.stopping; ++tries) {
+            uint32_t cid = 0; uint8_t cmd = 0; uint8_t pl[509]{};
+            if (recv_cell(&cid, &cmd, pl, 150)) {
+                if (cmd == CMD_RELAY && cid == g_tor.circ_id) {
+                    uint8_t rcmd = 0; uint16_t sid = 0, rlen = 0;
+                    if (decrypt_relay_cell(pl, &rcmd, &sid, &rlen) && rcmd == RELAY_RESOLVED && sid == rsid && rlen >= 6) {
+                        if (pl[11] == 4 && pl[12] == 4) { memcpy(ans_ip, pl + 13, 4); resolved = true; }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    uint8_t resp[300]{};
+    uint8_t *rp = resp + 28;
+    memcpy(rp, dns, qend);
+    rp[2] = 0x81; rp[3] = resolved ? 0x80 : 0x83;
+    wr16(rp + 6, resolved ? 1 : 0);
+    wr16(rp + 8, 0); wr16(rp + 10, 0);
+    unsigned dns_rlen = qend;
+    if (resolved) {
+        wr16(rp + dns_rlen, 0xC00Cu); dns_rlen += 2;
+        wr16(rp + dns_rlen, 1); dns_rlen += 2;
+        wr16(rp + dns_rlen, 1); dns_rlen += 2;
+        wr32(rp + dns_rlen, 60); dns_rlen += 4;
+        wr16(rp + dns_rlen, 4); dns_rlen += 2;
+        memcpy(rp + dns_rlen, ans_ip, 4); dns_rlen += 4;
+    }
+    resp[0] = 0x45;
+    wr16(resp + 2, (uint16_t)(28 + dns_rlen));
+    wr16(resp + 4, ++g_wg_peers[peer_idx].ip_id);
+    wr16(resp + 6, 0x4000); resp[8] = 64; resp[9] = 17;
+    memcpy(resp + 12, ip_pkt + 16, 4);
+    memcpy(resp + 16, ip_pkt + 12, 4);
+    wr16(resp + 10, inet_cksum(resp, 20));
+    wr16(resp + 20, dport); wr16(resp + 22, sport);
+    wr16(resp + 24, (uint16_t)(8 + dns_rlen));
+    wr16(resp + 26, tcp_udp_cksum(resp + 12, resp + 16, 17, resp + 20, 8 + dns_rlen));
+    wg_send_ip_packet(peer_idx, resp, 28 + dns_rlen);
+}
+
+static void wg_handle_ip(int peer_idx, const uint8_t *pkt, unsigned len) {
+    if (len < 20 || (pkt[0] >> 4) != 4) return;
+    unsigned ihl = (pkt[0] & 0x0Fu) * 4u;
+    unsigned tot = rd16(pkt + 2);
+    if (ihl < 20 || tot > len || tot < ihl) return;
+    uint8_t proto = pkt[9];
+    if (proto == 17) {
+        wg_handle_dns(peer_idx, pkt, tot);
+        return;
+    }
+    if (proto != 6 || tot < ihl + 20 || g_tor.hop_count < 3) return;
+    const uint8_t *tcp = pkt + ihl;
+    unsigned doff = ((tcp[12] >> 4) & 0x0Fu) * 4u;
+    if (doff < 20 || ihl + doff > tot) return;
+    uint16_t sport = rd16(tcp), dport = rd16(tcp + 2);
+    uint32_t seq = rd32(tcp + 4);
+    uint8_t flags = tcp[13];
+    const uint8_t *payload = tcp + doff;
+    unsigned plen = tot - ihl - doff;
+
+    g_tor.api->mutex_lock(g_tor.mtx);
+    int sidx = -1;
+    for (unsigned i = 0; i < MaxStreams; ++i) {
+        StreamSlot &s = g_tor.streams[i];
+        if (s.active && s.is_wg && s.cli_port == sport && s.srv_port == dport &&
+            memcmp(s.srv_ip, pkt + 16, 4) == 0) {
+            sidx = (int)i; break;
+        }
+    }
+    if (flags & 0x02) { // SYN
+        if (sidx < 0) {
+            for (unsigned i = 0; i < MaxStreams; ++i) {
+                if (!g_tor.streams[i].active) { sidx = (int)i; break; }
+            }
+        }
+        if (sidx >= 0) {
+            StreamSlot &s = g_tor.streams[sidx];
+            memset(&s, 0, sizeof(s));
+            s.active = true; s.is_wg = true; s.client_sock = -1;
+            s.wg_peer_idx = peer_idx;
+            s.stream_id = g_tor.next_stream_id++;
+            if (g_tor.next_stream_id == 0) g_tor.next_stream_id = 1;
+            memcpy(s.cli_ip, pkt + 12, 4);
+            memcpy(s.srv_ip, pkt + 16, 4);
+            s.cli_port = sport; s.srv_port = dport;
+            s.cli_seq = seq + 1u;
+            s.srv_seq = rand_u32();
+            s.recv_window = 500; s.send_window = 500;
+            snprintf(s.target, sizeof(s.target), "%u.%u.%u.%u:%u",
+                     s.srv_ip[0], s.srv_ip[1], s.srv_ip[2], s.srv_ip[3], (unsigned)dport);
+            send_relay_cell(RELAY_BEGIN, s.stream_id, (const uint8_t *)s.target, (unsigned)strlen(s.target) + 1);
+        }
+        g_tor.api->mutex_unlock(g_tor.mtx);
+        return;
+    }
+    if (sidx < 0) { g_tor.api->mutex_unlock(g_tor.mtx); return; }
+    StreamSlot &s = g_tor.streams[sidx];
+    if (flags & 0x04) { // RST
+        uint8_t reason = 6;
+        send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
+        s.active = false;
+        g_tor.api->mutex_unlock(g_tor.mtx);
+        return;
+    }
+    if (plen > 0 && s.connected) {
+        for (unsigned off = 0; off < plen; off += RelayPayloadMax) {
+            unsigned chunk = (plen - off) > RelayPayloadMax ? RelayPayloadMax : (plen - off);
+            send_relay_cell(RELAY_DATA, s.stream_id, payload + off, chunk);
+        }
+        s.cli_seq = seq + plen;
+        wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                        s.srv_seq, s.cli_seq, 0x10, nullptr, 0);
+    }
+    if (flags & 0x01) { // FIN
+        s.cli_seq = seq + plen + 1u;
+        wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                        s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
+        uint8_t reason = 6;
+        send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
+        s.active = false;
+    }
+    g_tor.api->mutex_unlock(g_tor.mtx);
+}
+
+static void wg_handle_packet(const uint8_t *buf, unsigned len, const uint8_t peer_ip[4], uint16_t peer_port) {
+    if (len < 4) return;
+    g_tor.wg_rx_bytes += (uint64_t)len;
+    uint8_t type = buf[0];
+    if (type == 1 && len == 148) {
+        // Noise_IKpsk2 Handshake Initiation
+        static const char kConstr[] = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+        static const char kIdent[]  = "WireGuard v1 zx2c4 Jason@zx2c4.com";
+        static const char kMac1L[]  = "mac1----";
+        uint8_t mac1_key[32], mac1_in[40], expected_mac1[16];
+        memcpy(mac1_in, kMac1L, 8); memcpy(mac1_in + 8, g_tor.wg_pub, 32);
+        blake2s(mac1_in, 40, mac1_key, 32);
+        blake2s(buf, 116, expected_mac1, 16, mac1_key, 32);
+        if (memcmp(expected_mac1, buf + 116, 16) != 0) return;
+
+        uint8_t C[32], H[32], tmp[64];
+        blake2s(kConstr, sizeof(kConstr) - 1, C, 32);
+        memcpy(tmp, C, 32); memcpy(tmp + 32, kIdent, sizeof(kIdent) - 1);
+        // kIdent is 34 bytes -> tmp needs 66 bytes
+        uint8_t tmp66[66];
+        memcpy(tmp66, C, 32); memcpy(tmp66 + 32, kIdent, 34);
+        blake2s(tmp66, 66, H, 32);
+        memcpy(tmp, H, 32); memcpy(tmp + 32, g_tor.wg_pub, 32);
+        blake2s(tmp, 64, H, 32);
+
+        uint32_t cli_idx = rd32_le(buf + 4);
+        const uint8_t *e_i = buf + 8;
+        wg_kdf(C, e_i, 32, C, nullptr, nullptr);
+        memcpy(tmp, H, 32); memcpy(tmp + 32, e_i, 32);
+        blake2s(tmp, 64, H, 32);
+
+        uint8_t ss[32], k[32];
+        if (!g_tor.api->x25519_shared(g_tor.wg_priv, e_i, ss)) return;
+        wg_kdf(C, ss, 32, C, k, nullptr);
+
+        uint8_t s_i[32];
+        if (!wg_aead_decrypt(k, 0, H, 32, buf + 40, 48, s_i)) return;
+        uint8_t h_in[80];
+        memcpy(h_in, H, 32); memcpy(h_in + 32, buf + 40, 48);
+        blake2s(h_in, 80, H, 32);
+
+        int pidx = -1;
+        for (unsigned i = 0; i < MaxWgPeers; ++i) {
+            if (g_wg_peers[i].used && memcmp(g_wg_peers[i].pub, s_i, 32) == 0) { pidx = (int)i; break; }
+        }
+        if (pidx < 0) return;
+
+        if (!g_tor.api->x25519_shared(g_tor.wg_priv, s_i, ss)) return;
+        wg_kdf(C, ss, 32, C, k, nullptr);
+        uint8_t ts[12];
+        if (!wg_aead_decrypt(k, 0, H, 32, buf + 88, 28, ts)) return;
+        memcpy(h_in, H, 32); memcpy(h_in + 32, buf + 88, 28);
+        blake2s(h_in, 60, H, 32);
+
+        // Build Handshake Response (92 bytes)
+        uint8_t er_priv[32], er_pub[32];
+        if (!g_tor.api->x25519_keygen(er_priv, er_pub)) return;
+        wg_kdf(C, er_pub, 32, C, nullptr, nullptr);
+        memcpy(tmp, H, 32); memcpy(tmp + 32, er_pub, 32);
+        blake2s(tmp, 64, H, 32);
+
+        if (!g_tor.api->x25519_shared(er_priv, e_i, ss)) return;
+        wg_kdf(C, ss, 32, C, nullptr, nullptr);
+        if (!g_tor.api->x25519_shared(er_priv, s_i, ss)) return;
+        wg_kdf(C, ss, 32, C, nullptr, nullptr);
+
+        uint8_t psk[32]{}, tau[32];
+        wg_kdf(C, psk, 32, C, tau, k);
+        memcpy(tmp, H, 32); memcpy(tmp + 32, tau, 32);
+        blake2s(tmp, 64, H, 32);
+
+        uint8_t resp[92]{};
+        resp[0] = 2;
+        uint32_t our_idx = g_next_wg_idx++;
+        wr32_le(resp + 4, our_idx);
+        wr32_le(resp + 8, cli_idx);
+        memcpy(resp + 12, er_pub, 32);
+        wg_aead_encrypt(k, 0, H, 32, nullptr, 0, resp + 44);
+
+        memcpy(mac1_in, kMac1L, 8); memcpy(mac1_in + 8, s_i, 32);
+        blake2s(mac1_in, 40, mac1_key, 32);
+        blake2s(resp, 60, resp + 60, 16, mac1_key, 32);
+
+        WgPeer &p = g_wg_peers[pidx];
+        p.our_idx = our_idx;
+        p.peer_idx = cli_idx;
+        memcpy(p.ep_ip, peer_ip, 4);
+        p.ep_port = peer_port;
+        p.tx_ctr = 0;
+        wg_kdf(C, nullptr, 0, p.key_recv, p.key_send, nullptr);
+        p.session_valid = true;
+
+        int sent = g_tor.api->udp_sendto(g_tor.wg_udp, resp, sizeof(resp), peer_ip, peer_port);
+        if (sent > 0) g_tor.wg_tx_bytes += (uint64_t)sent;
+        g_tor.api->log("INFO", "tor", "WireGuard VPN peer handshake complete");
+    } else if (type == 4 && len >= 32) {
+        uint32_t ridx = rd32_le(buf + 4);
+        int pidx = -1;
+        for (unsigned i = 0; i < MaxWgPeers; ++i) {
+            if (g_wg_peers[i].used && g_wg_peers[i].session_valid && g_wg_peers[i].our_idx == ridx) {
+                pidx = (int)i; break;
+            }
+        }
+        if (pidx < 0) return;
+        uint64_t ctr = rd64_le(buf + 8);
+        uint8_t pt[1500];
+        if (!wg_aead_decrypt(g_wg_peers[pidx].key_recv, ctr, nullptr, 0, buf + 16, len - 16, pt)) return;
+        memcpy(g_wg_peers[pidx].ep_ip, peer_ip, 4);
+        g_wg_peers[pidx].ep_port = peer_port;
+        unsigned ptlen = len - 32;
+        if (ptlen >= 20) wg_handle_ip(pidx, pt, ptlen);
+    }
+}
+
+static void wg_worker_task(void *) {
+    g_tor.wg_alive = true;
+    uint8_t buf[1600];
+    while (!g_tor.stopping) {
+        if (!g_tor.running || !g_tor.api->net_is_up()) {
+            if (g_tor.wg_udp >= 0) { g_tor.api->udp_close(g_tor.wg_udp); g_tor.wg_udp = -1; }
+            g_tor.api->msleep(200);
+            continue;
+        }
+        if (g_tor.wg_udp < 0) {
+            g_tor.wg_udp = g_tor.api->udp_bind(g_tor.wg_port);
+            if (g_tor.wg_udp < 0) { g_tor.api->msleep(1000); continue; }
+        }
+        uint8_t pip[4]{}; uint16_t pport = 0;
+        int n = g_tor.api->udp_recvfrom(g_tor.wg_udp, buf, sizeof(buf), pip, &pport, 1);
+        if (n > 0) wg_handle_packet(buf, (unsigned)n, pip, pport);
+        else g_tor.api->msleep(5);
+    }
+    if (g_tor.wg_udp >= 0) { g_tor.api->udp_close(g_tor.wg_udp); g_tor.wg_udp = -1; }
+    g_tor.wg_alive = false;
+}
+
 static void pump_or_and_streams() {
     // 1. Drain any incoming OR cells non-blockingly
     uint8_t hdr[5]{};
@@ -993,10 +1750,21 @@ static void pump_or_and_streams() {
                             if (!s.active || s.stream_id != rsid) continue;
                             if (rcmd == RELAY_CONNECTED) {
                                 s.connected = true;
-                                const uint8_t ok_rep[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
-                                tcp_send_all(s.client_sock, ok_rep, 10);
+                                if (s.is_wg) {
+                                    wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                                    s.srv_seq++, s.cli_seq, 0x12, nullptr, 0);
+                                } else {
+                                    const uint8_t ok_rep[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+                                    tcp_send_all(s.client_sock, ok_rep, 10);
+                                }
                             } else if (rcmd == RELAY_DATA) {
-                                tcp_send_all(s.client_sock, pl + 11, rlen);
+                                if (s.is_wg) {
+                                    wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                                    s.srv_seq, s.cli_seq, 0x18, pl + 11, rlen);
+                                    s.srv_seq += rlen;
+                                } else {
+                                    tcp_send_all(s.client_sock, pl + 11, rlen);
+                                }
                                 if (--s.recv_window <= 450) {
                                     s.recv_window += 50;
                                     send_relay_cell(RELAY_SENDME, s.stream_id, nullptr, 0);
@@ -1006,7 +1774,12 @@ static void pump_or_and_streams() {
                                     send_relay_cell(RELAY_SENDME, 0, nullptr, 0);
                                 }
                             } else if (rcmd == RELAY_END) {
-                                g_tor.api->tcp_close(s.client_sock);
+                                if (s.is_wg) {
+                                    wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                                    s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
+                                } else {
+                                    g_tor.api->tcp_close(s.client_sock);
+                                }
                                 s.active = false;
                                 s.client_sock = -1;
                             }
@@ -1021,7 +1794,7 @@ static void pump_or_and_streams() {
     uint8_t buf[RelayPayloadMax];
     for (unsigned i = 0; i < MaxStreams; ++i) {
         StreamSlot &s = g_tor.streams[i];
-        if (!s.active || !s.connected) continue;
+        if (!s.active || !s.connected || s.is_wg) continue;
         int n = g_tor.api->tcp_recv(s.client_sock, buf, sizeof(buf), 1);
         if (n > 0) {
             if (!send_relay_cell(RELAY_DATA, s.stream_id, buf, (unsigned)n)) {
@@ -1209,25 +1982,51 @@ static int http_tor(void *, const char *method, const char *subpath,
     (void)body_len;
     unsigned cap = *out_len;
     *content_type = "application/json";
+    if (strcmp(subpath, "/wg_profile") == 0) {
+        uint8_t cpriv[32]{}, cpub[32]{};
+        if (!g_tor.api->x25519_keygen(cpriv, cpub)) {
+            int n = snprintf(out, cap, "{\"apiVersion\":1,\"ok\":false,\"error\":\"Keygen failed\"}");
+            *out_len = n > 0 ? (unsigned)n : 0u;
+            return 500;
+        }
+        wg_add_peer_pub(cpub);
+        char cpriv_b64[64]{}, spub_b64[64]{};
+        b64_encode(cpriv, 32, cpriv_b64);
+        b64_encode(g_tor.wg_pub, 32, spub_b64);
+        int n = snprintf(out, cap,
+                 "{\"apiVersion\":1,\"ok\":true,\"privateKey\":\"%s\",\"serverPubKey\":\"%s\","
+                 "\"wgPort\":%u,\"address\":\"10.66.0.2/32\",\"dns\":\"10.66.0.1\",\"allowedIps\":\"0.0.0.0/0\"}",
+                 cpriv_b64, spub_b64, (unsigned)g_tor.wg_port);
+        *out_len = n > 0 ? (unsigned)n : 0u;
+        return 200;
+    }
+
     if (strcmp(subpath, "/status") == 0 || strcmp(subpath, "/") == 0) {
         g_tor.api->mutex_lock(g_tor.mtx);
-        char h0[48]{}, h1[48]{}, h2[48]{};
+        char h0[48]{}, h1[48]{}, h2[48]{}, spub_b64[64]{};
+        b64_encode(g_tor.wg_pub, 32, spub_b64);
+        unsigned wpeers = 0, wact = 0;
+        for (unsigned i = 0; i < MaxWgPeers; ++i) {
+            if (g_wg_peers[i].used) { wpeers++; if (g_wg_peers[i].session_valid) wact++; }
+        }
         if (g_tor.hop_count >= 1) snprintf(h0, sizeof(h0), "%s (%u.%u.%u.%u:%u)", g_tor.hops[0].node.nick, g_tor.hops[0].node.ip[0], g_tor.hops[0].node.ip[1], g_tor.hops[0].node.ip[2], g_tor.hops[0].node.ip[3], (unsigned)g_tor.hops[0].node.or_port);
         if (g_tor.hop_count >= 2) snprintf(h1, sizeof(h1), "%s (%u.%u.%u.%u:%u)", g_tor.hops[1].node.nick, g_tor.hops[1].node.ip[0], g_tor.hops[1].node.ip[1], g_tor.hops[1].node.ip[2], g_tor.hops[1].node.ip[3], (unsigned)g_tor.hops[1].node.or_port);
         if (g_tor.hop_count >= 3) snprintf(h2, sizeof(h2), "%s (%u.%u.%u.%u:%u)", g_tor.hops[2].node.nick, g_tor.hops[2].node.ip[0], g_tor.hops[2].node.ip[1], g_tor.hops[2].node.ip[2], g_tor.hops[2].node.ip[3], (unsigned)g_tor.hops[2].node.or_port);
         int n = snprintf(out, cap,
                  "{\"apiVersion\":1,\"running\":%s,\"mode\":\"%s\",\"state\":\"%s\","
-                 "\"detail\":\"%s\",\"lastError\":\"%s\",\"socksPort\":%u,"
+                 "\"detail\":\"%s\",\"lastError\":\"%s\",\"socksPort\":%u,\"wgPort\":%u,"
+                 "\"wgPubKey\":\"%s\",\"wgPeers\":%u,\"wgActive\":%u,"
                  "\"upstreamHost\":\"%s\",\"upstreamPort\":%u,\"hopCount\":%u,"
                  "\"hops\":[\"%s\",\"%s\",\"%s\"],\"bytesTx\":%llu,\"bytesRx\":%llu}",
                  g_tor.running ? "true" : "false",
                  g_tor.mode == MODE_SOCKS5 ? "socks5" : "direct",
                  g_tor.state_str, g_tor.detail, g_tor.last_error,
-                 (unsigned)g_tor.socks_port,
+                 (unsigned)g_tor.socks_port, (unsigned)g_tor.wg_port,
+                 spub_b64, wpeers, wact,
                  g_tor.upstream_host, (unsigned)g_tor.upstream_port,
                  g_tor.hop_count, h0, h1, h2,
-                 (unsigned long long)g_tor.bytes_tx,
-                 (unsigned long long)g_tor.bytes_rx);
+                 (unsigned long long)(g_tor.bytes_tx + g_tor.wg_tx_bytes),
+                 (unsigned long long)(g_tor.bytes_rx + g_tor.wg_rx_bytes));
         g_tor.api->mutex_unlock(g_tor.mtx);
         *out_len = n > 0 ? (unsigned)n : 0u;
         return 200;
@@ -1300,22 +2099,26 @@ int pixel_module_init(const PixelHostApi *api, PixelModuleHandle mod, const char
     g_tor.or_tcp = -1;
     g_tor.or_tls = -1;
     g_tor.socks_listener = -1;
+    g_tor.wg_udp = -1;
+    g_tor.wg_port = 51820;
     g_tor.next_stream_id = 1;
     snprintf(g_tor.mod_dir, sizeof(g_tor.mod_dir), "%s", mod_dir ? mod_dir : "/opt/modules/tor");
     g_tor.mtx = api->mutex_create();
 
     load_config();
+    wg_load_or_create_keys();
     g_tor.running = g_tor.auto_start;
     set_state(g_tor.running ? "starting" : "stopped",
-              g_tor.running ? "Tor module initialized" : "Tor stopped");
+              g_tor.running ? "Tor + WireGuard VPN initialized" : "Tor stopped");
 
     api->register_command(mod, "tor", "Tor client control (status|start|stop|newnym|mode)", cmd_tor, nullptr);
-    api->register_service(mod, "tor", "Tor 3-hop OR / SOCKS5 proxy", svc_state, svc_ctrl, nullptr);
+    api->register_service(mod, "tor", "Tor 3-hop OR / WireGuard VPN / SOCKS5", svc_state, svc_ctrl, nullptr);
     api->register_http_route(mod, "/api/v1/ext/tor", http_tor, nullptr);
     api->register_widget(mod, "tor", "Tor Network", widget_tor, nullptr);
 
     api->task_spawn(tor_worker_task, nullptr, 32768, "mod-tor-or");
     api->task_spawn(socks_accept_task, nullptr, 16384, "mod-tor-socks");
+    api->task_spawn(wg_worker_task, nullptr, 24576, "mod-tor-wg");
     api->log("INFO", "tor", "Tor C++ module loaded");
     return 0;
 }
@@ -1329,7 +2132,11 @@ void pixel_module_deinit(PixelModuleHandle) {
         g_tor.api->tcp_close(g_tor.socks_listener);
         g_tor.socks_listener = -1;
     }
-    for (int i = 0; i < 40 && (g_tor.worker_alive || g_tor.socks_alive); ++i) {
+    if (g_tor.wg_udp >= 0) {
+        g_tor.api->udp_close(g_tor.wg_udp);
+        g_tor.wg_udp = -1;
+    }
+    for (int i = 0; i < 40 && (g_tor.worker_alive || g_tor.socks_alive || g_tor.wg_alive); ++i) {
         g_tor.api->msleep(25);
     }
     if (g_tor.mtx) {

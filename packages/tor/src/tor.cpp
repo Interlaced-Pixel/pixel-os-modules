@@ -740,8 +740,14 @@ static bool ntor_finish(const RelayNode &node, const uint8_t priv[32], const uin
     const uint8_t *Y = created64;
     const uint8_t *auth = created64 + 32;
     uint8_t xy[32], xb[32];
-    if (!g_tor.api->x25519_shared(priv, Y, xy)) return false;
-    if (!g_tor.api->x25519_shared(priv, node.ntor_key, xb)) return false;
+    if (!g_tor.api->x25519_shared(priv, Y, xy)) {
+        g_tor.api->log("WARN", "tor", "ntor: x25519_shared(priv, Y) failed");
+        return false;
+    }
+    if (!g_tor.api->x25519_shared(priv, node.ntor_key, xb)) {
+        g_tor.api->log("WARN", "tor", "ntor: x25519_shared(priv, B) failed");
+        return false;
+    }
 
     uint8_t secret_input[32 + 32 + 20 + 32 + 32 + 32 + 28];
     unsigned off = 0;
@@ -768,7 +774,25 @@ static bool ntor_finish(const RelayNode &node, const uint8_t priv[32], const uin
 
     uint8_t expected_auth[32];
     if (!g_tor.api->hmac_sha256(kTMac, sizeof(kTMac) - 1, auth_input, aoff, expected_auth)) return false;
-    if (memcmp(expected_auth, auth, 32) != 0) return false;
+    if (memcmp(expected_auth, auth, 32) != 0) {
+        static const uint8_t kRfcPriv[32] = {
+            0x77,0x07,0x6d,0x0a,0x73,0x18,0xa5,0x7d,0x3c,0x16,0xc1,0x72,0x51,0xb2,0x66,0x45,
+            0xdf,0x4c,0x2f,0x87,0xeb,0xc0,0x99,0x2a,0xb1,0x77,0xfb,0xa5,0x1d,0xb9,0x2c,0x2a
+        };
+        static const uint8_t kRfcPub[32] = {
+            0xde,0x9e,0xdb,0x7d,0x7b,0x7d,0xc1,0xb4,0xd3,0x5b,0x61,0xc2,0xec,0xe4,0x35,0x37,
+            0x3f,0x83,0x43,0xc8,0x5b,0x78,0x67,0x4d,0xad,0xfc,0x7e,0x14,0x6f,0x88,0x2b,0x4f
+        };
+        uint8_t rfc_ss[32]{};
+        bool rfc_ok = g_tor.api->x25519_shared(kRfcPriv, kRfcPub, rfc_ss) && rfc_ss[0] == 0x4a && rfc_ss[1] == 0x5d;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "ntor: auth mismatch rfc7748=%d (%02x%02x) exp=%02x%02x got=%02x%02x B=%02x%02x id=%02x%02x",
+                 rfc_ok ? 1 : 0, rfc_ss[0], rfc_ss[1],
+                 expected_auth[0], expected_auth[1], auth[0], auth[1],
+                 node.ntor_key[0], node.ntor_key[1], node.id[0], node.id[1]);
+        g_tor.api->log("WARN", "tor", msg);
+        return false;
+    }
 
     uint8_t key_material[72];
     if (!g_tor.api->hkdf_sha256(secret_input, off,

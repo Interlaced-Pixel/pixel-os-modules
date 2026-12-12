@@ -1,6 +1,6 @@
 {
   "schemaVersion": 3,
-  "generatedAt": "2026-12-12T10:03:13.647215+00:00",
+  "generatedAt": "2026-12-12T10:41:14.289284+00:00",
   "abi": 3,
   "arch": "aarch64",
   "packages": [
@@ -59,9 +59,9 @@
       "description": "Standalone Tor OR v3/v4 3-hop ntor client & SOCKS5 proxy module",
       "depends": [],
       "src": "src/tor.cpp",
-      "src_bytes": 86967,
+      "src_bytes": 88201,
       "default_config": "mode=direct\nsocks_port=9050\nupstream_host=192.168.1.1\nupstream_port=9050\nauto_start=1",
-      "sha256": "0eb117a9e680836e022b993191dbdeeeb819af4abf41d46a5a900da404e3ca5c",
+      "sha256": "44192713f85c27fddd3a884876aa4549ee34469aee89b7b46f69049d220c5e9d",
       "portable_dir": "/opt/modules/tor"
     },
     {

@@ -721,7 +721,12 @@ static bool recv_cell(uint32_t *out_circ, uint8_t *out_cmd, uint8_t out_payload[
 }
 
 static bool ntor_build_onion_skin(const RelayNode &node, uint8_t priv[32], uint8_t pub[32], uint8_t out84[84]) {
-    if (!g_tor.api->x25519_keygen(priv, pub)) return false;
+    static const uint8_t kBase9[32] = {9};
+    g_tor.api->random_bytes(priv, 32);
+    priv[0] &= 248;
+    priv[31] &= 127;
+    priv[31] |= 64;
+    if (!g_tor.api->x25519_shared(priv, kBase9, pub)) return false;
     memcpy(out84, node.id, 20);
     memcpy(out84 + 20, node.ntor_key, 32);
     memcpy(out84 + 52, pub, 32);

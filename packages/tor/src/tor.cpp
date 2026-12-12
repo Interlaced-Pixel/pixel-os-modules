@@ -1059,7 +1059,7 @@ struct IkeSession {
     uint8_t sk_er[36];
     uint8_t sk_pi[32];
     uint8_t sk_pr[32];
-    uint8_t init_req_pkt[1024];
+    uint8_t init_req_pkt[1500];
     unsigned init_req_len;
     uint8_t init_resp_pkt[512];
     unsigned init_resp_len;
@@ -1377,10 +1377,10 @@ static unsigned ike_build_sk_reply(IkeSession &sess, uint8_t exch, uint32_t msg_
 
 static void ike_handle_sa_init(const uint8_t *msg, unsigned len, int sock, bool natt,
                                const uint8_t peer_ip[4], uint16_t peer_port) {
-    if (len < 32 || len > 1024) return;
+    if (len < 32 || len > 1500) return;
     uint8_t np = msg[16];
     unsigned pos = 28;
-    const uint8_t *ke_p = nullptr; unsigned ke_len = 0;
+    const uint8_t *ke_p = nullptr; unsigned ke_len = 0; uint16_t ke_grp = 0;
     const uint8_t *ni_p = nullptr; unsigned ni_len = 0;
     uint8_t chosen_prop = 1;
     bool sa_ok = false;
@@ -1423,8 +1423,9 @@ static void ike_handle_sa_init(const uint8_t *msg, unsigned len, int sock, bool 
                 ppos += prop_len;
                 if (last == 0) break;
             }
-        } else if (np == 34 && dlen >= 68) { // KE
-            if (rd16(pl) == 19) { ke_p = pl + 4; ke_len = dlen - 4u; }
+        } else if (np == 34 && dlen >= 4) { // KE
+            ke_grp = rd16(pl);
+            if (ke_grp == 19 && dlen >= 68) { ke_p = pl + 4; ke_len = dlen - 4u; }
         } else if (np == 40 && dlen >= 16) { // Nonce
             ni_p = pl; ni_len = dlen > 64u ? 64u : dlen;
         }
@@ -1432,8 +1433,25 @@ static void ike_handle_sa_init(const uint8_t *msg, unsigned len, int sock, bool 
         pos += plen;
     }
 
+    if (sa_ok && ke_grp != 0 && ke_grp != 19) {
+        // Send N(INVALID_KE_PAYLOAD = 17) requesting DH Group 19 (ECP-256)
+        uint8_t rsp[38]{};
+        memcpy(rsp, msg, 8);
+        rsp[16] = 41; rsp[17] = 0x20; rsp[18] = 34; rsp[19] = 0x20;
+        wr32(rsp + 20, 0); wr32(rsp + 24, sizeof(rsp));
+        rsp[28] = 0; rsp[29] = 0; wr16(rsp + 30, 10);
+        rsp[32] = 0; rsp[33] = 0; wr16(rsp + 34, 17);
+        wr16(rsp + 36, 19);
+        ike_send_pkt(sock, natt, rsp, sizeof(rsp), peer_ip, peer_port);
+        g_tor.api->log("INFO", "tor", "IKE_SA_INIT requested DH Group 19 via INVALID_KE_PAYLOAD");
+        return;
+    }
+
     if (!sa_ok || !ke_p || ke_len != 64 || !ni_p) {
-        g_tor.api->log("WARN", "tor", "IKE_SA_INIT rejected (need AES-256-GCM / SHA2-256 / ECP-256)");
+        char msg_err[128];
+        snprintf(msg_err, sizeof(msg_err), "IKE_SA_INIT rejected (sa=%d ke_grp=%u ke_len=%u ni=%u len=%u)",
+                 sa_ok ? 1 : 0, (unsigned)ke_grp, ke_len, ni_len, len);
+        g_tor.api->log("WARN", "tor", msg_err);
         return;
     }
 
@@ -1656,7 +1674,7 @@ static void ike_handle_encrypted(const uint8_t *msg, unsigned len, int sock, boo
     g_tor.api->hmac_sha256(g_tor.ike_psk, (unsigned)strlen(g_tor.ike_psk), "Key Pad for IKEv2", 17, key_pad);
     g_tor.api->hmac_sha256(sess.sk_pi, 32, idi_body, idi_len, mac_idi);
 
-    uint8_t signed_i[1024 + 32 + 32];
+    uint8_t signed_i[1500 + 32 + 32];
     memcpy(signed_i, sess.init_req_pkt, sess.init_req_len);
     memcpy(signed_i + sess.init_req_len, sess.nr, 32);
     memcpy(signed_i + sess.init_req_len + 32, mac_idi, 32);

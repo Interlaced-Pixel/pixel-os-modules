@@ -1190,6 +1190,55 @@ static void ike_load_or_create_psk() {
     g_tor.api->vfs_write(ppath, 0, (const uint8_t *)g_tor.ike_psk, 24, true, false);
 }
 
+struct DnsSlot {
+    bool active;
+    uint16_t stream_id;
+    int sess_idx;
+    uint8_t cli_ip[4];
+    uint8_t srv_ip[4];
+    uint16_t sport;
+    uint16_t dport;
+    uint8_t dns_q[160];
+    unsigned qend;
+};
+
+constexpr unsigned MaxDnsSlots = 16;
+static DnsSlot g_dns_slots[MaxDnsSlots];
+
+static void vpn_send_dns_reply(int sess_idx, const uint8_t cli_ip[4], const uint8_t srv_ip[4],
+                               uint16_t sport, uint16_t dport,
+                               const uint8_t *dns_q, unsigned qend,
+                               bool resolved, const uint8_t ans_ip[4], bool nxdomain) {
+    if (qend > 160 || sess_idx < 0 || (unsigned)sess_idx >= MaxIkeSessions) return;
+    uint8_t resp[300]{};
+    uint8_t *rp = resp + 28;
+    memcpy(rp, dns_q, qend);
+    rp[2] = 0x81;
+    rp[3] = resolved ? 0x80 : (nxdomain ? 0x83 : 0x80);
+    wr16(rp + 6, resolved ? 1 : 0);
+    wr16(rp + 8, 0); wr16(rp + 10, 0);
+    unsigned dns_rlen = qend;
+    if (resolved && ans_ip) {
+        wr16(rp + dns_rlen, 0xC00Cu); dns_rlen += 2;
+        wr16(rp + dns_rlen, 1); dns_rlen += 2;
+        wr16(rp + dns_rlen, 1); dns_rlen += 2;
+        wr32(rp + dns_rlen, 60); dns_rlen += 4;
+        wr16(rp + dns_rlen, 4); dns_rlen += 2;
+        memcpy(rp + dns_rlen, ans_ip, 4); dns_rlen += 4;
+    }
+    resp[0] = 0x45;
+    wr16(resp + 2, (uint16_t)(28 + dns_rlen));
+    wr16(resp + 4, ++g_ike_sessions[sess_idx].ip_id);
+    wr16(resp + 6, 0x4000); resp[8] = 64; resp[9] = 17;
+    memcpy(resp + 12, srv_ip, 4);
+    memcpy(resp + 16, cli_ip, 4);
+    wr16(resp + 10, inet_cksum(resp, 20));
+    wr16(resp + 20, dport); wr16(resp + 22, sport);
+    wr16(resp + 24, (uint16_t)(8 + dns_rlen));
+    wr16(resp + 26, tcp_udp_cksum(resp + 12, resp + 16, 17, resp + 20, 8 + dns_rlen));
+    vpn_send_ip_packet(sess_idx, resp, 28 + dns_rlen);
+}
+
 static void vpn_handle_dns(int sess_idx, const uint8_t *ip_pkt, unsigned ip_len) {
     unsigned ihl = (ip_pkt[0] & 0x0Fu) * 4u;
     if (ip_len < ihl + 8 + 12) return;
@@ -1215,56 +1264,33 @@ static void vpn_handle_dns(int sess_idx, const uint8_t *ip_pkt, unsigned ip_len)
     if (pos + 4 > dlen || !qoff) return;
     uint16_t qtype = rd16(dns + pos);
     unsigned qend = pos + 4;
+    if (qend > 160) return;
 
-    uint8_t ans_ip[4]{};
-    bool resolved = false;
-    if (qtype == 1) {
-        g_tor.api->mutex_lock(g_tor.mtx);
-        uint16_t rsid = g_tor.next_stream_id++;
-        if (g_tor.next_stream_id == 0) g_tor.next_stream_id = 1;
-        send_relay_cell(RELAY_RESOLVE, rsid, (const uint8_t *)qname, (unsigned)strlen(qname) + 1);
-        g_tor.api->mutex_unlock(g_tor.mtx);
-
-        for (int tries = 0; tries < 25 && !g_tor.stopping; ++tries) {
-            uint32_t cid = 0; uint8_t cmd = 0; uint8_t pl[509]{};
-            if (recv_cell(&cid, &cmd, pl, 150)) {
-                if (cmd == CMD_RELAY && cid == g_tor.circ_id) {
-                    uint8_t rcmd = 0; uint16_t sid = 0, rlen = 0;
-                    if (decrypt_relay_cell(pl, &rcmd, &sid, &rlen) && rcmd == RELAY_RESOLVED && sid == rsid && rlen >= 6) {
-                        if (pl[11] == 4 && pl[12] == 4) { memcpy(ans_ip, pl + 13, 4); resolved = true; }
-                        break;
-                    }
-                }
-            }
-        }
+    if (qtype != 1) {
+        // Return NOERROR (0 answers) for AAAA/HTTPS/SVCB so macOS doesn't negative-cache NXDOMAIN
+        vpn_send_dns_reply(sess_idx, ip_pkt + 12, ip_pkt + 16, sport, dport, dns, qend, false, nullptr, false);
+        return;
     }
 
-    uint8_t resp[300]{};
-    uint8_t *rp = resp + 28;
-    memcpy(rp, dns, qend);
-    rp[2] = 0x81; rp[3] = resolved ? 0x80 : 0x83;
-    wr16(rp + 6, resolved ? 1 : 0);
-    wr16(rp + 8, 0); wr16(rp + 10, 0);
-    unsigned dns_rlen = qend;
-    if (resolved) {
-        wr16(rp + dns_rlen, 0xC00Cu); dns_rlen += 2;
-        wr16(rp + dns_rlen, 1); dns_rlen += 2;
-        wr16(rp + dns_rlen, 1); dns_rlen += 2;
-        wr32(rp + dns_rlen, 60); dns_rlen += 4;
-        wr16(rp + dns_rlen, 4); dns_rlen += 2;
-        memcpy(rp + dns_rlen, ans_ip, 4); dns_rlen += 4;
+    g_tor.api->mutex_lock(g_tor.mtx);
+    int slot = -1;
+    for (unsigned i = 0; i < MaxDnsSlots; ++i) {
+        if (!g_dns_slots[i].active) { slot = (int)i; break; }
     }
-    resp[0] = 0x45;
-    wr16(resp + 2, (uint16_t)(28 + dns_rlen));
-    wr16(resp + 4, ++g_ike_sessions[sess_idx].ip_id);
-    wr16(resp + 6, 0x4000); resp[8] = 64; resp[9] = 17;
-    memcpy(resp + 12, ip_pkt + 16, 4);
-    memcpy(resp + 16, ip_pkt + 12, 4);
-    wr16(resp + 10, inet_cksum(resp, 20));
-    wr16(resp + 20, dport); wr16(resp + 22, sport);
-    wr16(resp + 24, (uint16_t)(8 + dns_rlen));
-    wr16(resp + 26, tcp_udp_cksum(resp + 12, resp + 16, 17, resp + 20, 8 + dns_rlen));
-    vpn_send_ip_packet(sess_idx, resp, 28 + dns_rlen);
+    if (slot < 0) slot = 0;
+    DnsSlot &ds = g_dns_slots[slot];
+    ds.active = true;
+    ds.sess_idx = sess_idx;
+    memcpy(ds.cli_ip, ip_pkt + 12, 4);
+    memcpy(ds.srv_ip, ip_pkt + 16, 4);
+    ds.sport = sport;
+    ds.dport = dport;
+    memcpy(ds.dns_q, dns, qend);
+    ds.qend = qend;
+    ds.stream_id = g_tor.next_stream_id++;
+    if (g_tor.next_stream_id == 0) g_tor.next_stream_id = 1;
+    send_relay_cell(RELAY_RESOLVE, ds.stream_id, (const uint8_t *)qname, (unsigned)strlen(qname) + 1);
+    g_tor.api->mutex_unlock(g_tor.mtx);
 }
 
 static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
@@ -1876,10 +1902,11 @@ static void ike_worker_task(void *) {
 }
 
 static void pump_or_and_streams() {
-    // 1. Drain any incoming OR cells non-blockingly
-    uint8_t hdr[5]{};
-    int hn = g_tor.api->tls_recv(g_tor.or_tls, hdr, g_tor.link_proto >= 4 ? 5 : 3, 1);
-    if (hn > 0) {
+    // 1. Drain incoming OR cells non-blockingly (up to 16 per tick)
+    for (int cells = 0; cells < 16 && !g_tor.stopping; ++cells) {
+        uint8_t hdr[5]{};
+        int hn = g_tor.api->tls_recv(g_tor.or_tls, hdr, g_tor.link_proto >= 4 ? 5 : 3, 1);
+        if (hn <= 0) break;
         unsigned need = (g_tor.link_proto >= 4 ? 5u : 3u) - (unsigned)hn;
         if (need == 0 || tls_recv_exact(hdr + hn, need, 2000)) {
             uint32_t cid = g_tor.link_proto >= 4 ? rd32(hdr) : rd16(hdr);
@@ -1892,6 +1919,29 @@ static void pump_or_and_streams() {
                 } else if (cmd == CMD_RELAY && cid == g_tor.circ_id) {
                     uint8_t rcmd = 0; uint16_t rsid = 0; uint16_t rlen = 0;
                     if (decrypt_relay_cell(pl, &rcmd, &rsid, &rlen)) {
+                        if (rcmd == RELAY_RESOLVED) {
+                            g_tor.api->mutex_lock(g_tor.mtx);
+                            for (unsigned i = 0; i < MaxDnsSlots; ++i) {
+                                DnsSlot &ds = g_dns_slots[i];
+                                if (!ds.active || ds.stream_id != rsid) continue;
+                                ds.active = false;
+                                uint8_t ans_ip[4]{};
+                                bool resolved = false;
+                                unsigned roff = 0;
+                                const uint8_t *rp = pl + 11;
+                                while (roff + 2 <= rlen) {
+                                    uint8_t atype = rp[roff], alen = rp[roff + 1];
+                                    if (roff + 2u + alen > rlen) break;
+                                    if (atype == 4 && alen == 4) { memcpy(ans_ip, rp + roff + 2, 4); resolved = true; break; }
+                                    roff += 2u + alen;
+                                }
+                                vpn_send_dns_reply(ds.sess_idx, ds.cli_ip, ds.srv_ip, ds.sport, ds.dport,
+                                                   ds.dns_q, ds.qend, resolved, ans_ip, !resolved);
+                                break;
+                            }
+                            g_tor.api->mutex_unlock(g_tor.mtx);
+                            continue;
+                        }
                         for (unsigned i = 0; i < MaxStreams; ++i) {
                             StreamSlot &s = g_tor.streams[i];
                             if (!s.active || s.stream_id != rsid) continue;

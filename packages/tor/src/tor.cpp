@@ -2289,18 +2289,6 @@ __attribute__((visibility("default")))
 void pixel_module_deinit(PixelModuleHandle) {
     g_tor.stopping = true;
     g_tor.running = false;
-    if (g_tor.socks_listener >= 0) {
-        g_tor.api->tcp_close(g_tor.socks_listener);
-        g_tor.socks_listener = -1;
-    }
-    if (g_tor.ike_udp_500 >= 0) {
-        g_tor.api->udp_close(g_tor.ike_udp_500);
-        g_tor.ike_udp_500 = -1;
-    }
-    if (g_tor.ike_udp_4500 >= 0) {
-        g_tor.api->udp_close(g_tor.ike_udp_4500);
-        g_tor.ike_udp_4500 = -1;
-    }
     for (int i = 0; i < 240 && (g_tor.worker_alive || g_tor.socks_alive || g_tor.ike_alive); ++i) {
         g_tor.api->msleep(25);
     }

@@ -554,7 +554,8 @@ static bool on_consensus_line(const char *line, void *ctx) {
         bool has_fast = strstr(line, " Fast") != nullptr;
         bool has_run = strstr(line, " Running") != nullptr;
         bool has_val = strstr(line, " Valid") != nullptr;
-        cs->fast_valid = has_fast && has_run && has_val;
+        bool has_stb = strstr(line, " Stable") != nullptr;
+        cs->fast_valid = has_fast && has_run && has_val && has_stb;
         cs->flag_guard = strstr(line, " Guard") != nullptr;
         cs->flag_exit = strstr(line, " Exit") != nullptr && strstr(line, " BadExit") == nullptr;
     } else if (cs->have_r && cs->fast_valid && strncmp(line, "p ", 2) == 0) {
@@ -960,8 +961,9 @@ static bool build_circuit() {
 
         bool extended = false;
         for (int tries = 0; tries < 8; ++tries) {
-            if (!recv_cell(&cid, &cmd, pl, 8000)) break;
+            if (!recv_cell(&cid, &cmd, pl, 6000)) break;
             if (cmd == CMD_PADDING || cmd == CMD_VPADDING) continue;
+            if (cmd == CMD_DESTROY) break;
             if (cmd == CMD_RELAY && cid == g_tor.circ_id) {
                 uint8_t rcmd = 0; uint16_t rsid = 0; uint16_t rlen = 0;
                 if (decrypt_relay_cell(pl, &rcmd, &rsid, &rlen) && rcmd == RELAY_EXTENDED2 && rlen >= 66) {
@@ -2032,7 +2034,7 @@ static void tor_worker_task(void *) {
         if (g_tor.hop_count < 3 || g_tor.want_rebuild) {
             g_tor.want_rebuild = false;
             if (!build_circuit()) {
-                for (int w = 0; w < 50 && !g_tor.stopping && g_tor.running; ++w) g_tor.api->msleep(100);
+                for (int w = 0; w < 5 && !g_tor.stopping && g_tor.running; ++w) g_tor.api->msleep(100);
                 continue;
             }
         }

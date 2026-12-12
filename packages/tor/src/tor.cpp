@@ -153,6 +153,11 @@ struct TorState {
     char ike_psk[40];
     uint64_t vpn_rx_bytes;
     uint64_t vpn_tx_bytes;
+
+    // Exit node selection
+    char selected_exit[32];
+    RelayNode exit_choices[16];
+    unsigned exit_choice_count;
 };
 
 static TorState g_tor;
@@ -352,6 +357,8 @@ static void load_config() {
                 if (p > 0 && p < 65535) g_tor.upstream_port = (uint16_t)p;
             } else if (strcmp(k, "auto_start") == 0) {
                 g_tor.auto_start = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+            } else if (strcmp(k, "exit") == 0) {
+                snprintf(g_tor.selected_exit, sizeof(g_tor.selected_exit), "%s", v);
             }
         }
         if (!nl) break;
@@ -362,14 +369,15 @@ static void load_config() {
 static void save_config() {
     char path[128];
     snprintf(path, sizeof(path), "%s/config.conf", g_tor.mod_dir);
-    char buf[256];
+    char buf[320];
     int n = snprintf(buf, sizeof(buf),
-                     "mode=%s\nsocks_port=%u\nupstream_host=%s\nupstream_port=%u\nauto_start=%d\n",
+                     "mode=%s\nsocks_port=%u\nupstream_host=%s\nupstream_port=%u\nauto_start=%d\nexit=%s\n",
                      g_tor.mode == MODE_SOCKS5 ? "socks5" : "direct",
                      (unsigned)g_tor.socks_port,
                      g_tor.upstream_host,
                      (unsigned)g_tor.upstream_port,
-                     g_tor.auto_start ? 1 : 0);
+                     g_tor.auto_start ? 1 : 0,
+                     g_tor.selected_exit);
     if (n > 0) g_tor.api->vfs_write(path, 0, (const uint8_t *)buf, (unsigned)n, true, false);
 }
 
@@ -639,9 +647,23 @@ static bool select_three_hops(RelayNode out_hops[3]) {
         return false;
     }
 
+    g_tor.api->mutex_lock(g_tor.mtx);
+    unsigned ecnt = cs.n_exits < 16u ? cs.n_exits : 16u;
+    g_tor.exit_choice_count = ecnt;
+    for (unsigned i = 0; i < ecnt; ++i) g_tor.exit_choices[i] = exits[i];
+    g_tor.api->mutex_unlock(g_tor.mtx);
+
     out_hops[0] = guards[rand_u32() % cs.n_guards];
     out_hops[1] = mids[rand_u32() % cs.n_mids];
     out_hops[2] = exits[rand_u32() % cs.n_exits];
+    if (g_tor.selected_exit[0] && strcmp(g_tor.selected_exit, "auto") != 0) {
+        for (unsigned i = 0; i < cs.n_exits; ++i) {
+            if (strcmp(exits[i].nick, g_tor.selected_exit) == 0) {
+                out_hops[2] = exits[i];
+                break;
+            }
+        }
+    }
     g_tor.api->free(guards); g_tor.api->free(mids); g_tor.api->free(exits);
 
     char fp0[41], fp1[41], fp2[41];
@@ -1411,7 +1433,7 @@ static void ike_handle_sa_init(const uint8_t *msg, unsigned len, int sock, bool 
                         uint16_t tid = rd16(pl + tpos + 6);
                         if (ttype == 1 && tid == 20) {
                             if (tlen >= 12 && rd16(pl + tpos + 8) == 0x800Eu && rd16(pl + tpos + 10) == 256) has_gcm256 = true;
-                        } else if (ttype == 3 && tid == 5) has_prf256 = true;
+                        } else if (ttype == 2 && tid == 5) has_prf256 = true;
                         else if (ttype == 4 && tid == 19) has_dh19 = true;
                         tpos += tlen;
                     }
@@ -1517,7 +1539,7 @@ static void ike_handle_sa_init(const uint8_t *msg, unsigned len, int sock, bool 
     r[o++] = 0; r[o++] = 0; wr16(r + o, 36); o += 2;
     r[o++] = chosen_prop; r[o++] = 1; r[o++] = 0; r[o++] = 3;
     r[o++] = 3; r[o++] = 0; wr16(r + o, 12); o += 2; r[o++] = 1; r[o++] = 0; wr16(r + o, 20); o += 2; wr16(r + o, 0x800Eu); o += 2; wr16(r + o, 256); o += 2;
-    r[o++] = 3; r[o++] = 0; wr16(r + o, 8); o += 2; r[o++] = 3; r[o++] = 0; wr16(r + o, 5); o += 2;
+    r[o++] = 3; r[o++] = 0; wr16(r + o, 8); o += 2; r[o++] = 2; r[o++] = 0; wr16(r + o, 5); o += 2;
     r[o++] = 0; r[o++] = 0; wr16(r + o, 8); o += 2; r[o++] = 4; r[o++] = 0; wr16(r + o, 19); o += 2;
 
     // KE (4 + 4 + 64 = 72 bytes)
@@ -2127,18 +2149,33 @@ static int http_tor(void *, const char *method, const char *subpath,
         if (g_tor.hop_count >= 1) snprintf(h0, sizeof(h0), "%s (%u.%u.%u.%u:%u)", g_tor.hops[0].node.nick, g_tor.hops[0].node.ip[0], g_tor.hops[0].node.ip[1], g_tor.hops[0].node.ip[2], g_tor.hops[0].node.ip[3], (unsigned)g_tor.hops[0].node.or_port);
         if (g_tor.hop_count >= 2) snprintf(h1, sizeof(h1), "%s (%u.%u.%u.%u:%u)", g_tor.hops[1].node.nick, g_tor.hops[1].node.ip[0], g_tor.hops[1].node.ip[1], g_tor.hops[1].node.ip[2], g_tor.hops[1].node.ip[3], (unsigned)g_tor.hops[1].node.or_port);
         if (g_tor.hop_count >= 3) snprintf(h2, sizeof(h2), "%s (%u.%u.%u.%u:%u)", g_tor.hops[2].node.nick, g_tor.hops[2].node.ip[0], g_tor.hops[2].node.ip[1], g_tor.hops[2].node.ip[2], g_tor.hops[2].node.ip[3], (unsigned)g_tor.hops[2].node.or_port);
+        char exits_json[1024]{};
+        unsigned eo = 0;
+        exits_json[eo++] = '[';
+        for (unsigned i = 0; i < g_tor.exit_choice_count && eo + 64 < sizeof(exits_json); ++i) {
+            const RelayNode &en = g_tor.exit_choices[i];
+            int k = snprintf(exits_json + eo, sizeof(exits_json) - eo,
+                             "%s{\"nick\":\"%s\",\"ip\":\"%u.%u.%u.%u\"}",
+                             i ? "," : "", en.nick, en.ip[0], en.ip[1], en.ip[2], en.ip[3]);
+            if (k > 0) eo += (unsigned)k;
+        }
+        exits_json[eo++] = ']';
+        exits_json[eo] = 0;
         int n = snprintf(out, cap,
                  "{\"apiVersion\":1,\"running\":%s,\"mode\":\"%s\",\"state\":\"%s\","
                  "\"detail\":\"%s\",\"lastError\":\"%s\",\"socksPort\":%u,\"ikePort\":500,\"nattPort\":4500,"
                  "\"ikeSessions\":%u,\"ikeActive\":%u,"
                  "\"upstreamHost\":\"%s\",\"upstreamPort\":%u,\"hopCount\":%u,"
-                 "\"hops\":[\"%s\",\"%s\",\"%s\"],\"bytesTx\":%llu,\"bytesRx\":%llu}",
+                 "\"hops\":[\"%s\",\"%s\",\"%s\"],\"selectedExit\":\"%s\",\"exits\":%s,"
+                 "\"bytesTx\":%llu,\"bytesRx\":%llu}",
                  g_tor.running ? "true" : "false",
                  g_tor.mode == MODE_SOCKS5 ? "socks5" : "direct",
                  g_tor.state_str, g_tor.detail, g_tor.last_error,
                  (unsigned)g_tor.socks_port, isess, iact,
                  g_tor.upstream_host, (unsigned)g_tor.upstream_port,
                  g_tor.hop_count, h0, h1, h2,
+                 g_tor.selected_exit[0] ? g_tor.selected_exit : "auto",
+                 exits_json,
                  (unsigned long long)(g_tor.bytes_tx + g_tor.vpn_tx_bytes),
                  (unsigned long long)(g_tor.bytes_rx + g_tor.vpn_rx_bytes));
         g_tor.api->mutex_unlock(g_tor.mtx);
@@ -2160,6 +2197,17 @@ static int http_tor(void *, const char *method, const char *subpath,
             save_config();
             g_tor.want_rebuild = true;
             snprintf(msg, sizeof(msg), "Switched to direct 3-hop Tor OR mode");
+        } else if (const char *ep = strstr(body, "exit=")) {
+            ep += 5;
+            char ex[32]{};
+            unsigned ei = 0;
+            while (*ep && *ep != '&' && ei + 1 < sizeof(ex)) ex[ei++] = *ep++;
+            ex[ei] = 0;
+            if (strcmp(ex, "auto") == 0) g_tor.selected_exit[0] = 0;
+            else snprintf(g_tor.selected_exit, sizeof(g_tor.selected_exit), "%s", ex);
+            save_config();
+            g_tor.want_rebuild = true;
+            snprintf(msg, sizeof(msg), "Switching exit node to %s", ex[0] ? ex : "auto");
         } else {
             snprintf(msg, sizeof(msg), "Unknown Tor control action");
         }

@@ -163,11 +163,29 @@ struct TorState {
     char exit_country[8];
     RelayNode exit_choices[32];
     unsigned exit_choice_count;
+    RelayNode pinned_guard;
+    bool has_pinned_guard;
     uint32_t circuit_ms;
     uint32_t exit_bw_kbps;
+    uint64_t next_pad_ms;
 };
 
 static TorState g_tor;
+
+struct DnsCacheEntry {
+    bool valid;
+    char qname[128];
+    uint8_t ip4[4];
+    uint32_t ts_sec;
+};
+static DnsCacheEntry g_dns_cache[16];
+static unsigned g_dns_cache_next = 0;
+
+static uint32_t rand_u32() {
+    uint32_t v = 0;
+    g_tor.api->random_bytes(&v, sizeof(v));
+    return v;
+}
 
 // --- Helpers ---
 
@@ -519,16 +537,30 @@ static bool fetch_dir_http(const DirAuthority &da, const char *path,
 struct ConsensusScan {
     RelayNode *guards;
     unsigned n_guards;
+    unsigned seen_guards;
     RelayNode *mids;
     unsigned n_mids;
+    unsigned seen_mids;
     RelayNode *exits;
     unsigned n_exits;
+    unsigned seen_exits;
+    bool full_scan;
     RelayNode cur;
     bool have_r;
     bool fast_valid;
     bool flag_guard;
     bool flag_exit;
 };
+
+static void reservoir_push(RelayNode *arr, unsigned &cnt, unsigned &seen, const RelayNode &item) {
+    ++seen;
+    if (cnt < MaxRelayCandidates) {
+        arr[cnt++] = item;
+    } else {
+        unsigned r = rand_u32() % seen;
+        if (r < MaxRelayCandidates) arr[r] = item;
+    }
+}
 
 static bool on_consensus_line(const char *line, void *ctx) {
     ConsensusScan *cs = (ConsensusScan *)ctx;
@@ -578,17 +610,17 @@ static bool on_consensus_line(const char *line, void *ctx) {
     } else if (cs->have_r && cs->fast_valid && strncmp(line, "p ", 2) == 0) {
         bool exit_ok = cs->flag_exit && strncmp(line, "p accept ", 9) == 0 &&
                        (strstr(line, "80") != nullptr || strstr(line, "443") != nullptr);
-        if (cs->flag_guard && cs->n_guards < MaxRelayCandidates) {
+        if (cs->flag_guard) {
             cs->cur.is_guard = true;
-            cs->guards[cs->n_guards++] = cs->cur;
-        } else if (exit_ok && cs->n_exits < MaxRelayCandidates) {
+            reservoir_push(cs->guards, cs->n_guards, cs->seen_guards, cs->cur);
+        } else if (exit_ok) {
             cs->cur.is_exit = true;
-            cs->exits[cs->n_exits++] = cs->cur;
-        } else if (!cs->flag_exit && cs->n_mids < MaxRelayCandidates) {
-            cs->mids[cs->n_mids++] = cs->cur;
+            reservoir_push(cs->exits, cs->n_exits, cs->seen_exits, cs->cur);
+        } else if (!cs->flag_exit) {
+            reservoir_push(cs->mids, cs->n_mids, cs->seen_mids, cs->cur);
         }
         cs->have_r = false;
-        if (cs->n_guards >= 24 && cs->n_mids >= 24 && cs->n_exits >= 32) return false;
+        if (!cs->full_scan && cs->n_guards >= 24 && cs->n_mids >= 24 && cs->n_exits >= 32) return false;
     }
     return true;
 }
@@ -596,6 +628,8 @@ static bool on_consensus_line(const char *line, void *ctx) {
 struct DescScan {
     RelayNode *targets[3];
     int cur_idx;
+    char fp_hex[3][41];
+    bool family_conflict;
 };
 
 static bool on_desc_line(const char *line, void *ctx) {
@@ -625,14 +659,14 @@ static bool on_desc_line(const char *line, void *ctx) {
             memcpy(ds->targets[ds->cur_idx]->ntor_key, k, 32);
             ds->targets[ds->cur_idx]->has_ntor = true;
         }
+    } else if (ds->cur_idx >= 0 && strncmp(line, "family ", 7) == 0) {
+        for (int i = 0; i < 3; ++i) {
+            if (i != ds->cur_idx && ds->fp_hex[i][0] && strstr(line + 7, ds->fp_hex[i]) != nullptr) {
+                ds->family_conflict = true;
+            }
+        }
     }
     return true;
-}
-
-static uint32_t rand_u32() {
-    uint32_t v = 0;
-    g_tor.api->random_bytes(&v, sizeof(v));
-    return v;
 }
 
 static void sort_relays_by_bw(RelayNode *arr, unsigned n) {
@@ -726,6 +760,33 @@ static void enrich_exit_countries(RelayNode *exits, unsigned n_exits) {
     g_tor.api->free(resp);
 }
 
+static void load_pinned_guard() {
+    char gpath[128];
+    snprintf(gpath, sizeof(gpath), "%s/guard.conf", g_tor.mod_dir);
+    bool ok = false;
+    uint8_t raw[sizeof(RelayNode)]{};
+    if (g_tor.api->vfs_read(gpath, 0, raw, sizeof(raw), &ok) == (int)sizeof(RelayNode) && ok) {
+        memcpy(&g_tor.pinned_guard, raw, sizeof(RelayNode));
+        g_tor.has_pinned_guard = g_tor.pinned_guard.has_ntor && g_tor.pinned_guard.or_port > 0;
+    }
+}
+
+static void save_pinned_guard(const RelayNode &g) {
+    g_tor.pinned_guard = g;
+    g_tor.has_pinned_guard = true;
+    char gpath[128];
+    snprintf(gpath, sizeof(gpath), "%s/guard.conf", g_tor.mod_dir);
+    g_tor.api->vfs_write(gpath, 0, (const uint8_t *)&g, sizeof(RelayNode), true, false);
+}
+
+static void clear_pinned_guard() {
+    g_tor.has_pinned_guard = false;
+    memset(&g_tor.pinned_guard, 0, sizeof(g_tor.pinned_guard));
+    char gpath[128];
+    snprintf(gpath, sizeof(gpath), "%s/guard.conf", g_tor.mod_dir);
+    g_tor.api->vfs_write(gpath, 0, (const uint8_t *)&g_tor.pinned_guard, 1, true, false);
+}
+
 static bool select_three_hops(RelayNode out_hops[3]) {
     RelayNode *guards = (RelayNode *)g_tor.api->zalloc(sizeof(RelayNode) * MaxRelayCandidates);
     RelayNode *mids = (RelayNode *)g_tor.api->zalloc(sizeof(RelayNode) * MaxRelayCandidates);
@@ -737,6 +798,7 @@ static bool select_three_hops(RelayNode out_hops[3]) {
 
     ConsensusScan cs{};
     cs.guards = guards; cs.mids = mids; cs.exits = exits;
+    cs.full_scan = (g_tor.route_profile == PROFILE_ANON);
 
     bool got_cons = false;
     unsigned start_da = rand_u32() % (sizeof(kDirAuths) / sizeof(kDirAuths[0]));
@@ -756,7 +818,9 @@ static bool select_three_hops(RelayNode out_hops[3]) {
         return false;
     }
 
-    enrich_exit_countries(exits, cs.n_exits);
+    if (g_tor.route_profile != PROFILE_ANON || (g_tor.exit_country[0] && strcmp(g_tor.exit_country, "any") != 0)) {
+        enrich_exit_countries(exits, cs.n_exits);
+    }
 
     g_tor.api->mutex_lock(g_tor.mtx);
     unsigned ecnt = cs.n_exits < 32u ? cs.n_exits : 32u;
@@ -801,11 +865,17 @@ static bool select_three_hops(RelayNode out_hops[3]) {
         const RelayNode &cand = mids[rand_u32() % mpool];
         if (!same_subnet16(cand.ip, out_hops[2].ip)) { out_hops[1] = cand; break; }
     }
-    out_hops[0] = guards[rand_u32() % gpool];
-    for (unsigned tries = 0; tries < gpool; ++tries) {
-        const RelayNode &cand = guards[rand_u32() % gpool];
-        if (!same_subnet16(cand.ip, out_hops[1].ip) && !same_subnet16(cand.ip, out_hops[2].ip)) {
-            out_hops[0] = cand; break;
+    if (g_tor.route_profile == PROFILE_ANON && g_tor.has_pinned_guard &&
+        !same_subnet16(g_tor.pinned_guard.ip, out_hops[1].ip) &&
+        !same_subnet16(g_tor.pinned_guard.ip, out_hops[2].ip)) {
+        out_hops[0] = g_tor.pinned_guard;
+    } else {
+        out_hops[0] = guards[rand_u32() % gpool];
+        for (unsigned tries = 0; tries < gpool; ++tries) {
+            const RelayNode &cand = guards[rand_u32() % gpool];
+            if (!same_subnet16(cand.ip, out_hops[1].ip) && !same_subnet16(cand.ip, out_hops[2].ip)) {
+                out_hops[0] = cand; break;
+            }
         }
     }
     g_tor.api->free(guards); g_tor.api->free(mids); g_tor.api->free(exits);
@@ -821,12 +891,22 @@ static bool select_three_hops(RelayNode out_hops[3]) {
     ds.targets[0] = &out_hops[0];
     ds.targets[1] = &out_hops[1];
     ds.targets[2] = &out_hops[2];
+    memcpy(ds.fp_hex[0], fp0, 41);
+    memcpy(ds.fp_hex[1], fp1, 41);
+    memcpy(ds.fp_hex[2], fp2, 41);
 
     set_state("bootstrapping", "Fetching relay ntor keys...");
     for (unsigned a = 0; a < sizeof(kDirAuths) / sizeof(kDirAuths[0]); ++a) {
         const DirAuthority &da = kDirAuths[(start_da + a) % (sizeof(kDirAuths) / sizeof(kDirAuths[0]))];
         if (fetch_dir_http(da, dpath, on_desc_line, &ds) &&
             out_hops[0].has_ntor && out_hops[1].has_ntor && out_hops[2].has_ntor) {
+            if (g_tor.route_profile == PROFILE_ANON && ds.family_conflict) {
+                set_state("bootstrapping", "Family conflict detected, re-selecting...");
+                return false;
+            }
+            if (g_tor.route_profile == PROFILE_ANON && !g_tor.has_pinned_guard) {
+                save_pinned_guard(out_hops[0]);
+            }
             return true;
         }
     }
@@ -1009,6 +1089,7 @@ static bool decrypt_relay_cell(uint8_t payload[509], uint8_t *out_rcmd, uint16_t
 
 static bool build_circuit() {
     close_or_conn();
+    memset(g_dns_cache, 0, sizeof(g_dns_cache));
     uint64_t t_start = g_tor.api->uptime_ms();
     RelayNode chosen[3]{};
     if (!select_three_hops(chosen)) return false;
@@ -1016,12 +1097,14 @@ static bool build_circuit() {
     set_state("connecting", "Connecting TLS to Tor guard...");
     g_tor.or_tcp = g_tor.api->tcp_connect(chosen[0].ip, chosen[0].or_port, 8000);
     if (g_tor.or_tcp < 0) {
+        if (g_tor.has_pinned_guard && memcmp(g_tor.pinned_guard.id, chosen[0].id, 20) == 0) clear_pinned_guard();
         set_state("error", "Guard TCP connect failed", chosen[0].nick);
         return false;
     }
     g_tor.api->tcp_set_timeout(g_tor.or_tcp, 10000, 5000);
     g_tor.or_tls = g_tor.api->tls_connect(g_tor.or_tcp, nullptr, false);
     if (g_tor.or_tls < 0) {
+        if (g_tor.has_pinned_guard && memcmp(g_tor.pinned_guard.id, chosen[0].id, 20) == 0) clear_pinned_guard();
         close_or_conn();
         set_state("error", "Guard TLS handshake failed", chosen[0].nick);
         return false;
@@ -1049,13 +1132,11 @@ static bool build_circuit() {
     }
     if (!got_netinfo) { close_or_conn(); return false; }
 
-    // Send NETINFO reply
+    // Send NETINFO reply (send 0.0.0.0 for client IP to avoid leaking local LAN address)
     uint8_t ni[509]{};
     wr32(ni, 0); // timestamp
     ni[4] = 4; ni[5] = 4; memcpy(ni + 6, chosen[0].ip, 4);
     ni[10] = 1; ni[11] = 4; ni[12] = 4;
-    PixelHostNetInfo ninfo{};
-    if (g_tor.api->net_info(&ninfo)) memcpy(ni + 13, ninfo.ip, 4);
     if (!send_cell(0, CMD_NETINFO, ni, 509)) { close_or_conn(); return false; }
 
     // CREATE2 Hop 1
@@ -1391,15 +1472,6 @@ static void vpn_send_dns_reply(int sess_idx, const uint8_t cli_ip[4], const uint
     wr16(resp + 26, tcp_udp_cksum(resp + 12, resp + 16, 17, resp + 20, 8 + dns_rlen));
     vpn_send_ip_packet(sess_idx, resp, 28 + dns_rlen);
 }
-
-struct DnsCacheEntry {
-    bool valid;
-    char qname[128];
-    uint8_t ip4[4];
-    uint32_t ts_sec;
-};
-static DnsCacheEntry g_dns_cache[16];
-static unsigned g_dns_cache_next = 0;
 
 static void vpn_handle_dns(int sess_idx, const uint8_t *ip_pkt, unsigned ip_len) {
     unsigned ihl = (ip_pkt[0] & 0x0Fu) * 4u;
@@ -2232,6 +2304,14 @@ static void tor_worker_task(void *) {
         }
 
         pump_or_and_streams();
+        if (g_tor.route_profile == PROFILE_ANON && g_tor.hop_count == 3) {
+            uint64_t now_ms = g_tor.api->uptime_ms();
+            if (now_ms >= g_tor.next_pad_ms) {
+                g_tor.next_pad_ms = now_ms + 1500u + (rand_u32() % 2500u);
+                if (rand_u32() & 1u) send_relay_cell(RELAY_DROP, 0, nullptr, 0);
+                else send_cell(0, CMD_PADDING, nullptr, 0);
+            }
+        }
         g_tor.api->msleep(10);
     }
     close_or_conn();
@@ -2544,6 +2624,7 @@ int pixel_module_init(const PixelHostApi *api, PixelModuleHandle mod, const char
     g_tor.mtx = api->mutex_create();
 
     load_config();
+    load_pinned_guard();
     ike_load_or_create_psk();
     g_tor.running = g_tor.auto_start;
     set_state(g_tor.running ? "starting" : "stopped",

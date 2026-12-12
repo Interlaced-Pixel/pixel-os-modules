@@ -98,8 +98,7 @@ struct StreamSlot {
     int recv_window;
     int send_window;
     char target[128];
-    // WireGuard virtual TCP state
-    int wg_peer_idx;
+    int wg_peer_idx; // IKEv2 Child SA session index
     uint8_t cli_ip[4];
     uint8_t srv_ip[4];
     uint16_t cli_port;
@@ -148,14 +147,13 @@ struct TorState {
     StreamSlot streams[MaxStreams];
     uint16_t next_stream_id;
 
-    // WireGuard VPN (:51820)
-    int wg_udp;
-    uint16_t wg_port;
-    volatile bool wg_alive;
-    uint8_t wg_priv[32];
-    uint8_t wg_pub[32];
-    uint64_t wg_rx_bytes;
-    uint64_t wg_tx_bytes;
+    // IKEv2 / IPsec NAT-T VPN (:500 & :4500)
+    int ike_udp_500;
+    int ike_udp_4500;
+    volatile bool ike_alive;
+    char ike_psk[40];
+    uint64_t vpn_rx_bytes;
+    uint64_t vpn_tx_bytes;
 };
 
 static TorState g_tor;
@@ -236,7 +234,7 @@ static void hex_encode(const uint8_t *in, unsigned len, char *out) {
     out[len * 2] = 0;
 }
 
-static void b64_encode(const uint8_t *in, unsigned len, char *out) {
+[[maybe_unused]] static void b64_encode(const uint8_t *in, unsigned len, char *out) {
     static const char tb[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     unsigned j = 0;
     for (unsigned i = 0; i < len; i += 3) {
@@ -251,279 +249,33 @@ static void b64_encode(const uint8_t *in, unsigned len, char *out) {
     out[j] = 0;
 }
 
-// --- WireGuard Crypto (BLAKE2s + ChaCha20-Poly1305) ---
+// --- IKEv2 PRF+ (HMAC-SHA256) ---
 
-static uint32_t ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-static uint32_t rol32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
-static uint32_t rd32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static uint64_t rd64_le(const uint8_t *p) {
-    return (uint64_t)rd32_le(p) | ((uint64_t)rd32_le(p + 4) << 32);
-}
-static void wr32_le(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
-static void wr64_le(uint8_t *p, uint64_t v) {
-    wr32_le(p, (uint32_t)v); wr32_le(p + 4, (uint32_t)(v >> 32));
-}
-
-struct Blake2sCtx {
-    uint32_t h[8];
-    uint32_t t[2];
-    uint8_t buf[64];
-    unsigned c;
-    unsigned outlen;
-};
-
-static void blake2s_compress(Blake2sCtx *S, bool last) {
-    static const uint32_t iv[8] = {
-        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
-    };
-    static const uint8_t sig[10][16] = {
-        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},{14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3},
-        {11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4},{7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8},
-        {9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13},{2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9},
-        {12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11},{13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10},
-        {6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5},{10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0}
-    };
-    uint32_t v[16], m[16];
-    for (int i = 0; i < 8; ++i) { v[i] = S->h[i]; v[i + 8] = iv[i]; }
-    v[12] ^= S->t[0]; v[13] ^= S->t[1];
-    if (last) v[14] = ~v[14];
-    for (int i = 0; i < 16; ++i) m[i] = rd32_le(S->buf + i * 4);
-    auto G = [&](int a, int b, int c, int d, uint32_t x, uint32_t y) {
-        v[a] += v[b] + x; v[d] = ror32(v[d] ^ v[a], 16);
-        v[c] += v[d];     v[b] = ror32(v[b] ^ v[c], 12);
-        v[a] += v[b] + y; v[d] = ror32(v[d] ^ v[a], 8);
-        v[c] += v[d];     v[b] = ror32(v[b] ^ v[c], 7);
-    };
-    for (int r = 0; r < 10; ++r) {
-        G(0,4,8,12,  m[sig[r][0]],  m[sig[r][1]]);  G(1,5,9,13,  m[sig[r][2]],  m[sig[r][3]]);
-        G(2,6,10,14, m[sig[r][4]],  m[sig[r][5]]);  G(3,7,11,15, m[sig[r][6]],  m[sig[r][7]]);
-        G(0,5,10,15, m[sig[r][8]],  m[sig[r][9]]);  G(1,6,11,12, m[sig[r][10]], m[sig[r][11]]);
-        G(2,7,8,13,  m[sig[r][12]], m[sig[r][13]]); G(3,4,9,14,  m[sig[r][14]], m[sig[r][15]]);
-    }
-    for (int i = 0; i < 8; ++i) S->h[i] ^= v[i] ^ v[i + 8];
-}
-
-static void blake2s_init(Blake2sCtx *S, unsigned outlen, const void *key, unsigned keylen) {
-    static const uint32_t iv[8] = {
-        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
-    };
-    memset(S, 0, sizeof(*S));
-    S->outlen = outlen;
-    for (int i = 0; i < 8; ++i) S->h[i] = iv[i];
-    S->h[0] ^= 0x01010000u ^ (keylen << 8) ^ outlen;
-    if (keylen > 0) {
-        memcpy(S->buf, key, keylen);
-        S->c = 64;
-    }
-}
-
-static void blake2s_update(Blake2sCtx *S, const void *in, unsigned inlen) {
-    const uint8_t *p = (const uint8_t *)in;
-    for (unsigned i = 0; i < inlen; ++i) {
-        if (S->c == 64) {
-            S->t[0] += 64;
-            if (S->t[0] < 64) S->t[1]++;
-            blake2s_compress(S, false);
-            S->c = 0;
+static void prf_plus_sha256(const uint8_t *key, unsigned key_len,
+                            const uint8_t *seed, unsigned seed_len,
+                            uint8_t *out, unsigned out_len) {
+    uint8_t t[32]{};
+    uint8_t buf[32 + 256 + 1];
+    unsigned off = 0;
+    uint8_t ctr = 1;
+    while (off < out_len) {
+        unsigned mlen = 0;
+        if (ctr > 1) {
+            memcpy(buf, t, 32);
+            mlen += 32;
         }
-        S->buf[S->c++] = p[i];
-    }
-}
-
-static void blake2s_final(Blake2sCtx *S, uint8_t *out) {
-    S->t[0] += S->c;
-    if (S->t[0] < S->c) S->t[1]++;
-    while (S->c < 64) S->buf[S->c++] = 0;
-    blake2s_compress(S, true);
-    uint8_t tmp[32];
-    for (int i = 0; i < 8; ++i) wr32_le(tmp + i * 4, S->h[i]);
-    memcpy(out, tmp, S->outlen);
-}
-
-static void blake2s(const void *in, unsigned len, uint8_t *out, unsigned outlen = 32, const void *key = nullptr, unsigned keylen = 0) {
-    Blake2sCtx S;
-    blake2s_init(&S, outlen, key, keylen);
-    if (in && len) blake2s_update(&S, in, len);
-    blake2s_final(&S, out);
-}
-
-static void hmac_blake2s(const uint8_t *key, unsigned klen, const uint8_t *d, unsigned dlen, uint8_t out[32]) {
-    uint8_t k[64]{};
-    if (klen > 64) blake2s(key, klen, k, 32);
-    else memcpy(k, key, klen);
-    uint8_t pad[64];
-    for (int i = 0; i < 64; ++i) pad[i] = k[i] ^ 0x36;
-    Blake2sCtx S;
-    blake2s_init(&S, 32, nullptr, 0);
-    blake2s_update(&S, pad, 64);
-    if (d && dlen) blake2s_update(&S, d, dlen);
-    uint8_t inner[32];
-    blake2s_final(&S, inner);
-    for (int i = 0; i < 64; ++i) pad[i] = k[i] ^ 0x5c;
-    blake2s_init(&S, 32, nullptr, 0);
-    blake2s_update(&S, pad, 64);
-    blake2s_update(&S, inner, 32);
-    blake2s_final(&S, out);
-}
-
-static void wg_kdf(const uint8_t c[32], const uint8_t *in, unsigned inlen, uint8_t *t1, uint8_t *t2, uint8_t *t3) {
-    uint8_t prk[32];
-    hmac_blake2s(c, 32, in, inlen, prk);
-    uint8_t b1 = 1;
-    hmac_blake2s(prk, 32, &b1, 1, t1);
-    if (t2) {
-        uint8_t m2[33]; memcpy(m2, t1, 32); m2[32] = 2;
-        hmac_blake2s(prk, 32, m2, 33, t2);
-        if (t3) {
-            uint8_t m3[33]; memcpy(m3, t2, 32); m3[32] = 3;
-            hmac_blake2s(prk, 32, m3, 33, t3);
+        unsigned sl = seed_len < 256u ? seed_len : 256u;
+        if (sl) {
+            memcpy(buf + mlen, seed, sl);
+            mlen += sl;
         }
+        buf[mlen++] = ctr++;
+        g_tor.api->hmac_sha256(key, key_len, buf, mlen, t);
+        unsigned take = out_len - off;
+        if (take > 32u) take = 32u;
+        memcpy(out + off, t, take);
+        off += take;
     }
-}
-
-static void chacha20_block(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12], uint8_t out[64]) {
-    uint32_t st[16] = {
-        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
-        rd32_le(key), rd32_le(key + 4), rd32_le(key + 8), rd32_le(key + 12),
-        rd32_le(key + 16), rd32_le(key + 20), rd32_le(key + 24), rd32_le(key + 28),
-        ctr, rd32_le(nonce), rd32_le(nonce + 4), rd32_le(nonce + 8)
-    };
-    uint32_t x[16];
-    memcpy(x, st, sizeof(x));
-    auto QR = [&](int a, int b, int c, int d) {
-        x[a] += x[b]; x[d] = rol32(x[d] ^ x[a], 16);
-        x[c] += x[d]; x[b] = rol32(x[b] ^ x[c], 12);
-        x[a] += x[b]; x[d] = rol32(x[d] ^ x[a], 8);
-        x[c] += x[d]; x[b] = rol32(x[b] ^ x[c], 7);
-    };
-    for (int i = 0; i < 10; ++i) {
-        QR(0,4,8,12); QR(1,5,9,13); QR(2,6,10,14); QR(3,7,11,15);
-        QR(0,5,10,15); QR(1,6,11,12); QR(2,7,8,13); QR(3,4,9,14);
-    }
-    for (int i = 0; i < 16; ++i) wr32_le(out + i * 4, x[i] + st[i]);
-}
-
-static void chacha20_xor(const uint8_t key[32], uint32_t ctr, const uint8_t nonce[12], const uint8_t *in, uint8_t *out, unsigned len) {
-    uint8_t blk[64];
-    for (unsigned off = 0; off < len; off += 64, ++ctr) {
-        chacha20_block(key, ctr, nonce, blk);
-        unsigned take = (len - off) < 64 ? (len - off) : 64;
-        for (unsigned i = 0; i < take; ++i) out[off + i] = in[off + i] ^ blk[i];
-    }
-}
-
-static void poly1305_mac(const uint8_t key[32], const uint8_t *aad, unsigned alen,
-                         const uint8_t *ct, unsigned clen, uint8_t tag[16]) {
-    uint32_t r0 = rd32_le(key)      & 0x0fffffffu;
-    uint32_t r1 = rd32_le(key + 4)  & 0x0ffffffcu;
-    uint32_t r2 = rd32_le(key + 8)  & 0x0ffffffcu;
-    uint32_t r3 = rd32_le(key + 12) & 0x0ffffffcu;
-    uint64_t h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
-    uint64_t s1 = r1 * 5ULL, s2 = r2 * 5ULL, s3 = r3 * 5ULL;
-    auto block = [&](const uint8_t *b, unsigned n, bool pad1) {
-        uint8_t tmp[16]{};
-        memcpy(tmp, b, n);
-        if (n < 16 && pad1) tmp[n] = 1;
-        h0 += rd32_le(tmp) & 0x3ffffffu;
-        h1 += (rd32_le(tmp + 3) >> 2) & 0x3ffffffu;
-        h2 += (rd32_le(tmp + 6) >> 4) & 0x3ffffffu;
-        h3 += (rd32_le(tmp + 9) >> 6) & 0x3ffffffu;
-        h4 += (rd32_le(tmp + 12) >> 8) | ((n == 16 || !pad1) ? (1u << 24) : 0u);
-        (void)s1; (void)s2; (void)s3; (void)r0;
-    };
-    (void)block;
-    // Use 32-bit 5-limb Poly1305 (26-bit limbs)
-    uint32_t pr0 = rd32_le(key) & 0x3ffffffu;
-    uint32_t pr1 = (rd32_le(key + 3) >> 2) & 0x3ffff03u;
-    uint32_t pr2 = (rd32_le(key + 6) >> 4) & 0x3ffc0ffu;
-    uint32_t pr3 = (rd32_le(key + 9) >> 6) & 0x3f03fffu;
-    uint32_t pr4 = (rd32_le(key + 12) >> 8) & 0x00fffffu;
-    uint32_t ps1 = pr1 * 5u, ps2 = pr2 * 5u, ps3 = pr3 * 5u, ps4 = pr4 * 5u;
-    h0 = h1 = h2 = h3 = h4 = 0;
-    auto feed = [&](const uint8_t *p, unsigned len) {
-        for (unsigned off = 0; off < len; off += 16) {
-            uint8_t blk[17]{};
-            unsigned take = (len - off) < 16 ? (len - off) : 16;
-            memcpy(blk, p + off, take);
-            blk[take] = 1;
-            h0 += rd32_le(blk) & 0x3ffffffu;
-            h1 += (rd32_le(blk + 3) >> 2) & 0x3ffffffu;
-            h2 += (rd32_le(blk + 6) >> 4) & 0x3ffffffu;
-            h3 += (rd32_le(blk + 9) >> 6) & 0x3ffffffu;
-            h4 += (rd32_le(blk + 12) >> 8) | ((uint32_t)blk[16] << 24);
-            uint64_t d0 = h0*pr0 + h1*ps4 + h2*ps3 + h3*ps2 + h4*ps1;
-            uint64_t d1 = h0*pr1 + h1*pr0 + h2*ps4 + h3*ps3 + h4*ps2;
-            uint64_t d2 = h0*pr2 + h1*pr1 + h2*pr0 + h3*ps4 + h4*ps3;
-            uint64_t d3 = h0*pr3 + h1*pr2 + h2*pr1 + h3*pr0 + h4*ps4;
-            uint64_t d4 = h0*pr4 + h1*pr3 + h2*pr2 + h3*pr1 + h4*pr0;
-            uint64_t c = d0 >> 26; h0 = d0 & 0x3ffffffu; d1 += c;
-            c = d1 >> 26; h1 = d1 & 0x3ffffffu; d2 += c;
-            c = d2 >> 26; h2 = d2 & 0x3ffffffu; d3 += c;
-            c = d3 >> 26; h3 = d3 & 0x3ffffffu; d4 += c;
-            c = d4 >> 26; h4 = d4 & 0x3ffffffu; h0 += c * 5u;
-            c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
-        }
-    };
-    auto pad16 = [&](unsigned len) {
-        uint8_t z[16]{};
-        if (len & 15u) feed(z, 16u - (len & 15u));
-    };
-    if (alen) { feed(aad, alen); pad16(alen); }
-    if (clen) { feed(ct, clen); pad16(clen); }
-    uint8_t lens[16];
-    wr64_le(lens, alen); wr64_le(lens + 8, clen);
-    feed(lens, 16);
-
-    uint64_t c = h1 >> 26; h1 &= 0x3ffffffu; h2 += c;
-    c = h2 >> 26; h2 &= 0x3ffffffu; h3 += c;
-    c = h3 >> 26; h3 &= 0x3ffffffu; h4 += c;
-    c = h4 >> 26; h4 &= 0x3ffffffu; h0 += c * 5u;
-    c = h0 >> 26; h0 &= 0x3ffffffu; h1 += c;
-    uint64_t g0 = h0 + 5u; c = g0 >> 26; g0 &= 0x3ffffffu;
-    uint64_t g1 = h1 + c;  c = g1 >> 26; g1 &= 0x3ffffffu;
-    uint64_t g2 = h2 + c;  c = g2 >> 26; g2 &= 0x3ffffffu;
-    uint64_t g3 = h3 + c;  c = g3 >> 26; g3 &= 0x3ffffffu;
-    uint64_t g4 = h4 + c - (1ULL << 26);
-    uint64_t mask = (g4 >> 63) - 1ULL;
-    h0 = (h0 & ~mask) | (g0 & mask); h1 = (h1 & ~mask) | (g1 & mask);
-    h2 = (h2 & ~mask) | (g2 & mask); h3 = (h3 & ~mask) | (g3 & mask);
-    h4 = (h4 & ~mask) | (g4 & mask);
-    uint64_t f0 = (h0 | (h1 << 26)) + rd32_le(key + 16);
-    uint64_t f1 = ((h1 >> 6) | (h2 << 20)) + rd32_le(key + 20) + (f0 >> 32);
-    uint64_t f2 = ((h2 >> 12) | (h3 << 14)) + rd32_le(key + 24) + (f1 >> 32);
-    uint64_t f3 = ((h3 >> 18) | (h4 << 8)) + rd32_le(key + 28) + (f2 >> 32);
-    wr32_le(tag, (uint32_t)f0); wr32_le(tag + 4, (uint32_t)f1);
-    wr32_le(tag + 8, (uint32_t)f2); wr32_le(tag + 12, (uint32_t)f3);
-}
-
-static void wg_aead_encrypt(const uint8_t key[32], uint64_t counter, const uint8_t *aad, unsigned alen,
-                            const uint8_t *pt, unsigned len, uint8_t *ct_and_tag) {
-    uint8_t nonce[12]{}; wr64_le(nonce + 4, counter);
-    uint8_t poly_key[64];
-    chacha20_block(key, 0, nonce, poly_key);
-    if (len) chacha20_xor(key, 1, nonce, pt, ct_and_tag, len);
-    poly1305_mac(poly_key, aad, alen, ct_and_tag, len, ct_and_tag + len);
-}
-
-static bool wg_aead_decrypt(const uint8_t key[32], uint64_t counter, const uint8_t *aad, unsigned alen,
-                            const uint8_t *ct_and_tag, unsigned total_len, uint8_t *pt) {
-    if (total_len < 16) return false;
-    unsigned clen = total_len - 16;
-    uint8_t nonce[12]{}; wr64_le(nonce + 4, counter);
-    uint8_t poly_key[64], tag[16];
-    chacha20_block(key, 0, nonce, poly_key);
-    poly1305_mac(poly_key, aad, alen, ct_and_tag, clen, tag);
-    uint8_t diff = 0;
-    for (int i = 0; i < 16; ++i) diff |= tag[i] ^ ct_and_tag[clen + i];
-    if (diff != 0) return false;
-    if (clen) chacha20_xor(key, 1, nonce, ct_and_tag, pt, clen);
-    return true;
 }
 
 static void set_state(const char *st, const char *det, const char *err = nullptr) {
@@ -1279,26 +1031,40 @@ static bool socks5_negotiate(int cli, char *out_target, unsigned cap) {
     return true;
 }
 
-// --- WireGuard Noise_IKpsk2 + L3 IPv4/TCP/DNS-over-Tor ---
+// --- IKEv2 / IPsec NAT-T + L3 IPv4/TCP/DNS-over-Tor ---
 
-constexpr unsigned MaxWgPeers = 8;
+constexpr unsigned MaxIkeSessions = 8;
 
-struct WgPeer {
+struct IkeSession {
     bool used;
-    bool session_valid;
-    uint8_t pub[32];
+    bool ike_valid;
+    bool esp_valid;
+    bool use_natt;
+    uint8_t spii[8];
+    uint8_t spir[8];
     uint8_t ep_ip[4];
     uint16_t ep_port;
-    uint32_t our_idx;
-    uint32_t peer_idx;
-    uint8_t key_recv[32];
-    uint8_t key_send[32];
-    uint64_t tx_ctr;
+    uint8_t ni[64];
+    unsigned ni_len;
+    uint8_t nr[32];
+    uint8_t sk_d[32];
+    uint8_t sk_ei[36];
+    uint8_t sk_er[36];
+    uint8_t sk_pi[32];
+    uint8_t sk_pr[32];
+    uint8_t init_req_pkt[1024];
+    unsigned init_req_len;
+    uint8_t init_resp_pkt[512];
+    unsigned init_resp_len;
+    uint32_t esp_spi_in;
+    uint32_t esp_spi_out;
+    uint8_t esp_key_in[36];
+    uint8_t esp_key_out[36];
+    uint32_t esp_seq_out;
     uint16_t ip_id;
 };
 
-static WgPeer g_wg_peers[MaxWgPeers];
-static uint32_t g_next_wg_idx = 1;
+static IkeSession g_ike_sessions[MaxIkeSessions];
 
 static uint16_t inet_cksum(const uint8_t *buf, unsigned len, uint32_t init_sum = 0) {
     uint32_t sum = init_sum;
@@ -1317,36 +1083,45 @@ static uint16_t tcp_udp_cksum(const uint8_t src[4], const uint8_t dst[4], uint8_
     return inet_cksum(seg, len, sum);
 }
 
-static void wg_send_ip_packet(int peer_idx, const uint8_t *ip_pkt, unsigned ip_len) {
-    if (peer_idx < 0 || (unsigned)peer_idx >= MaxWgPeers) return;
-    WgPeer &p = g_wg_peers[peer_idx];
-    if (!p.used || !p.session_valid || g_tor.wg_udp < 0) return;
+static void vpn_send_ip_packet(int sess_idx, const uint8_t *ip_pkt, unsigned ip_len) {
+    if (sess_idx < 0 || (unsigned)sess_idx >= MaxIkeSessions) return;
+    IkeSession &s = g_ike_sessions[sess_idx];
+    if (!s.used || !s.esp_valid || g_tor.ike_udp_4500 < 0 || ip_len > 1420) return;
 
-    unsigned padded = (ip_len + 15u) & ~15u;
-    if (padded > 1440) padded = ip_len;
-    uint8_t pt[1460]{};
+    unsigned pad_len = (4u - ((ip_len + 2u) & 3u)) & 3u;
+    unsigned pt_len = ip_len + pad_len + 2u;
+    uint8_t pt[1440]{};
     if (ip_len) memcpy(pt, ip_pkt, ip_len);
+    for (unsigned i = 0; i < pad_len; ++i) pt[ip_len + i] = (uint8_t)(i + 1);
+    pt[ip_len + pad_len] = (uint8_t)pad_len;
+    pt[ip_len + pad_len + 1] = 4; // IPv4
 
-    uint8_t pkt[16 + 1460 + 16]{};
-    pkt[0] = 4;
-    wr32_le(pkt + 4, p.peer_idx);
-    uint64_t ctr = p.tx_ctr++;
-    wr64_le(pkt + 8, ctr);
-    wg_aead_encrypt(p.key_send, ctr, nullptr, 0, pt, padded, pkt + 16);
-    unsigned total = 16u + padded + 16u;
-    int sent = g_tor.api->udp_sendto(g_tor.wg_udp, pkt, total, p.ep_ip, p.ep_port);
-    if (sent > 0) g_tor.wg_tx_bytes += (uint64_t)sent;
+    uint32_t seq = ++s.esp_seq_out;
+    uint8_t pkt[16 + 1440 + 16]{};
+    wr32(pkt, s.esp_spi_out);
+    wr32(pkt + 4, seq);
+    memset(pkt + 8, 0, 4);
+    wr32(pkt + 12, seq);
+
+    uint8_t nonce[12];
+    memcpy(nonce, s.esp_key_out + 32, 4);
+    memcpy(nonce + 4, pkt + 8, 8);
+    if (!g_tor.api->aes_gcm_encrypt(s.esp_key_out, nonce, 12, pkt, 8, pt, pt_len, pkt + 16, pkt + 16 + pt_len)) return;
+
+    unsigned total = 16u + pt_len + 16u;
+    int sent = g_tor.api->udp_sendto(g_tor.ike_udp_4500, pkt, total, s.ep_ip, s.ep_port);
+    if (sent > 0) g_tor.vpn_tx_bytes += (uint64_t)sent;
 }
 
-static void wg_send_tcp_seg(int peer_idx, const uint8_t src_ip[4], const uint8_t dst_ip[4],
-                            uint16_t src_port, uint16_t dst_port,
-                            uint32_t seq, uint32_t ack, uint8_t flags,
-                            const uint8_t *data, unsigned dlen) {
-    if (peer_idx < 0 || (unsigned)peer_idx >= MaxWgPeers || 40 + dlen > 1420) return;
-    uint8_t pkt[1440]{};
+static void vpn_send_tcp_seg(int sess_idx, const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                             uint16_t src_port, uint16_t dst_port,
+                             uint32_t seq, uint32_t ack, uint8_t flags,
+                             const uint8_t *data, unsigned dlen) {
+    if (sess_idx < 0 || (unsigned)sess_idx >= MaxIkeSessions || 40 + dlen > 1400) return;
+    uint8_t pkt[1420]{};
     pkt[0] = 0x45; pkt[1] = 0;
     wr16(pkt + 2, (uint16_t)(40 + dlen));
-    wr16(pkt + 4, ++g_wg_peers[peer_idx].ip_id);
+    wr16(pkt + 4, ++g_ike_sessions[sess_idx].ip_id);
     wr16(pkt + 6, 0x4000);
     pkt[8] = 64; pkt[9] = 6;
     memcpy(pkt + 12, src_ip, 4);
@@ -1358,80 +1133,35 @@ static void wg_send_tcp_seg(int peer_idx, const uint8_t src_ip[4], const uint8_t
     wr16(tcp + 2, dst_port);
     wr32(tcp + 4, seq);
     wr32(tcp + 8, ack);
-    tcp[12] = 0x50; // 20-byte header
+    tcp[12] = 0x50;
     tcp[13] = flags;
     wr16(tcp + 14, 32768);
     if (data && dlen) memcpy(tcp + 20, data, dlen);
     wr16(tcp + 16, tcp_udp_cksum(src_ip, dst_ip, 6, tcp, 20 + dlen));
-    wg_send_ip_packet(peer_idx, pkt, 40 + dlen);
+    vpn_send_ip_packet(sess_idx, pkt, 40 + dlen);
 }
 
-static void wg_load_or_create_keys() {
-    char kpath[128], ppath[128];
-    snprintf(kpath, sizeof(kpath), "%s/wg.key", g_tor.mod_dir);
+static void ike_load_or_create_psk() {
+    char ppath[128];
+    snprintf(ppath, sizeof(ppath), "%s/ikev2.psk", g_tor.mod_dir);
     bool ok = false;
     uint8_t raw[64]{};
-    if (g_tor.api->vfs_read(kpath, 0, raw, 64, &ok) == 64 && ok) {
-        memcpy(g_tor.wg_priv, raw, 32);
-        memcpy(g_tor.wg_pub, raw + 32, 32);
-    } else {
-        g_tor.api->x25519_keygen(g_tor.wg_priv, g_tor.wg_pub);
-        memcpy(raw, g_tor.wg_priv, 32);
-        memcpy(raw + 32, g_tor.wg_pub, 32);
-        g_tor.api->vfs_write(kpath, 0, raw, 64, true, false);
+    int n = g_tor.api->vfs_read(ppath, 0, raw, sizeof(raw) - 1, &ok);
+    if (ok && n >= 8) {
+        while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r' || raw[n - 1] == ' ')) --n;
+        raw[n] = 0;
+        snprintf(g_tor.ike_psk, sizeof(g_tor.ike_psk), "%s", (const char *)raw);
+        return;
     }
-    snprintf(ppath, sizeof(ppath), "%s/wg_peers.conf", g_tor.mod_dir);
-    uint8_t pbuf[1024]{};
-    int pn = g_tor.api->vfs_read(ppath, 0, pbuf, sizeof(pbuf) - 1, &ok);
-    if (ok && pn > 0) {
-        pbuf[pn] = 0;
-        char *cur = (char *)pbuf;
-        while (*cur) {
-            char *nl = strchr(cur, '\n');
-            if (nl) *nl = 0;
-            uint8_t pk[32]{};
-            if (b64_decode(cur, (unsigned)strlen(cur), pk, 32) == 32) {
-                for (unsigned i = 0; i < MaxWgPeers; ++i) {
-                    if (!g_wg_peers[i].used) {
-                        g_wg_peers[i].used = true;
-                        memcpy(g_wg_peers[i].pub, pk, 32);
-                        break;
-                    }
-                }
-            }
-            if (!nl) break;
-            cur = nl + 1;
-        }
-    }
+    static const char kAlpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    uint8_t rnd[24]{};
+    g_tor.api->random_bytes(rnd, sizeof(rnd));
+    for (unsigned i = 0; i < 24; ++i) g_tor.ike_psk[i] = kAlpha[rnd[i] % (sizeof(kAlpha) - 1)];
+    g_tor.ike_psk[24] = 0;
+    g_tor.api->vfs_write(ppath, 0, (const uint8_t *)g_tor.ike_psk, 24, true, false);
 }
 
-static void wg_add_peer_pub(const uint8_t pub[32]) {
-    for (unsigned i = 0; i < MaxWgPeers; ++i) {
-        if (g_wg_peers[i].used && memcmp(g_wg_peers[i].pub, pub, 32) == 0) return;
-    }
-    for (unsigned i = 0; i < MaxWgPeers; ++i) {
-        if (!g_wg_peers[i].used) {
-            memset(&g_wg_peers[i], 0, sizeof(g_wg_peers[i]));
-            g_wg_peers[i].used = true;
-            memcpy(g_wg_peers[i].pub, pub, 32);
-            break;
-        }
-    }
-    char ppath[128];
-    snprintf(ppath, sizeof(ppath), "%s/wg_peers.conf", g_tor.mod_dir);
-    char out[600]{};
-    unsigned off = 0;
-    for (unsigned i = 0; i < MaxWgPeers; ++i) {
-        if (!g_wg_peers[i].used) continue;
-        char b64[64];
-        b64_encode(g_wg_peers[i].pub, 32, b64);
-        int n = snprintf(out + off, sizeof(out) - off, "%s\n", b64);
-        if (n > 0) off += (unsigned)n;
-    }
-    if (off) g_tor.api->vfs_write(ppath, 0, (const uint8_t *)out, off, true, false);
-}
-
-static void wg_handle_dns(int peer_idx, const uint8_t *ip_pkt, unsigned ip_len) {
+static void vpn_handle_dns(int sess_idx, const uint8_t *ip_pkt, unsigned ip_len) {
     unsigned ihl = (ip_pkt[0] & 0x0Fu) * 4u;
     if (ip_len < ihl + 8 + 12) return;
     const uint8_t *udp = ip_pkt + ihl;
@@ -1497,7 +1227,7 @@ static void wg_handle_dns(int peer_idx, const uint8_t *ip_pkt, unsigned ip_len) 
     }
     resp[0] = 0x45;
     wr16(resp + 2, (uint16_t)(28 + dns_rlen));
-    wr16(resp + 4, ++g_wg_peers[peer_idx].ip_id);
+    wr16(resp + 4, ++g_ike_sessions[sess_idx].ip_id);
     wr16(resp + 6, 0x4000); resp[8] = 64; resp[9] = 17;
     memcpy(resp + 12, ip_pkt + 16, 4);
     memcpy(resp + 16, ip_pkt + 12, 4);
@@ -1505,17 +1235,17 @@ static void wg_handle_dns(int peer_idx, const uint8_t *ip_pkt, unsigned ip_len) 
     wr16(resp + 20, dport); wr16(resp + 22, sport);
     wr16(resp + 24, (uint16_t)(8 + dns_rlen));
     wr16(resp + 26, tcp_udp_cksum(resp + 12, resp + 16, 17, resp + 20, 8 + dns_rlen));
-    wg_send_ip_packet(peer_idx, resp, 28 + dns_rlen);
+    vpn_send_ip_packet(sess_idx, resp, 28 + dns_rlen);
 }
 
-static void wg_handle_ip(int peer_idx, const uint8_t *pkt, unsigned len) {
+static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
     if (len < 20 || (pkt[0] >> 4) != 4) return;
     unsigned ihl = (pkt[0] & 0x0Fu) * 4u;
     unsigned tot = rd16(pkt + 2);
     if (ihl < 20 || tot > len || tot < ihl) return;
     uint8_t proto = pkt[9];
     if (proto == 17) {
-        wg_handle_dns(peer_idx, pkt, tot);
+        vpn_handle_dns(sess_idx, pkt, tot);
         return;
     }
     if (proto != 6 || tot < ihl + 20 || g_tor.hop_count < 3) return;
@@ -1547,7 +1277,7 @@ static void wg_handle_ip(int peer_idx, const uint8_t *pkt, unsigned len) {
             StreamSlot &s = g_tor.streams[sidx];
             memset(&s, 0, sizeof(s));
             s.active = true; s.is_wg = true; s.client_sock = -1;
-            s.wg_peer_idx = peer_idx;
+            s.wg_peer_idx = sess_idx;
             s.stream_id = g_tor.next_stream_id++;
             if (g_tor.next_stream_id == 0) g_tor.next_stream_id = 1;
             memcpy(s.cli_ip, pkt + 12, 4);
@@ -1578,13 +1308,13 @@ static void wg_handle_ip(int peer_idx, const uint8_t *pkt, unsigned len) {
             send_relay_cell(RELAY_DATA, s.stream_id, payload + off, chunk);
         }
         s.cli_seq = seq + plen;
-        wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
-                        s.srv_seq, s.cli_seq, 0x10, nullptr, 0);
+        vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                         s.srv_seq, s.cli_seq, 0x10, nullptr, 0);
     }
     if (flags & 0x01) { // FIN
         s.cli_seq = seq + plen + 1u;
-        wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
-                        s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
+        vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                         s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
         uint8_t reason = 6;
         send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
         s.active = false;
@@ -1592,140 +1322,510 @@ static void wg_handle_ip(int peer_idx, const uint8_t *pkt, unsigned len) {
     g_tor.api->mutex_unlock(g_tor.mtx);
 }
 
-static void wg_handle_packet(const uint8_t *buf, unsigned len, const uint8_t peer_ip[4], uint16_t peer_port) {
-    if (len < 4) return;
-    g_tor.wg_rx_bytes += (uint64_t)len;
-    uint8_t type = buf[0];
-    if (type == 1 && len == 148) {
-        // Noise_IKpsk2 Handshake Initiation
-        static const char kConstr[] = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
-        static const char kIdent[]  = "WireGuard v1 zx2c4 Jason@zx2c4.com";
-        static const char kMac1L[]  = "mac1----";
-        uint8_t mac1_key[32], mac1_in[40], expected_mac1[16];
-        memcpy(mac1_in, kMac1L, 8); memcpy(mac1_in + 8, g_tor.wg_pub, 32);
-        blake2s(mac1_in, 40, mac1_key, 32);
-        blake2s(buf, 116, expected_mac1, 16, mac1_key, 32);
-        if (memcmp(expected_mac1, buf + 116, 16) != 0) return;
-
-        uint8_t C[32], H[32], tmp[64];
-        blake2s(kConstr, sizeof(kConstr) - 1, C, 32);
-        memcpy(tmp, C, 32); memcpy(tmp + 32, kIdent, sizeof(kIdent) - 1);
-        // kIdent is 34 bytes -> tmp needs 66 bytes
-        uint8_t tmp66[66];
-        memcpy(tmp66, C, 32); memcpy(tmp66 + 32, kIdent, 34);
-        blake2s(tmp66, 66, H, 32);
-        memcpy(tmp, H, 32); memcpy(tmp + 32, g_tor.wg_pub, 32);
-        blake2s(tmp, 64, H, 32);
-
-        uint32_t cli_idx = rd32_le(buf + 4);
-        const uint8_t *e_i = buf + 8;
-        wg_kdf(C, e_i, 32, C, nullptr, nullptr);
-        memcpy(tmp, H, 32); memcpy(tmp + 32, e_i, 32);
-        blake2s(tmp, 64, H, 32);
-
-        uint8_t ss[32], k[32];
-        if (!g_tor.api->x25519_shared(g_tor.wg_priv, e_i, ss)) return;
-        wg_kdf(C, ss, 32, C, k, nullptr);
-
-        uint8_t s_i[32];
-        if (!wg_aead_decrypt(k, 0, H, 32, buf + 40, 48, s_i)) return;
-        uint8_t h_in[80];
-        memcpy(h_in, H, 32); memcpy(h_in + 32, buf + 40, 48);
-        blake2s(h_in, 80, H, 32);
-
-        int pidx = -1;
-        for (unsigned i = 0; i < MaxWgPeers; ++i) {
-            if (g_wg_peers[i].used && memcmp(g_wg_peers[i].pub, s_i, 32) == 0) { pidx = (int)i; break; }
-        }
-        if (pidx < 0) return;
-
-        if (!g_tor.api->x25519_shared(g_tor.wg_priv, s_i, ss)) return;
-        wg_kdf(C, ss, 32, C, k, nullptr);
-        uint8_t ts[12];
-        if (!wg_aead_decrypt(k, 0, H, 32, buf + 88, 28, ts)) return;
-        memcpy(h_in, H, 32); memcpy(h_in + 32, buf + 88, 28);
-        blake2s(h_in, 60, H, 32);
-
-        // Build Handshake Response (92 bytes)
-        uint8_t er_priv[32], er_pub[32];
-        if (!g_tor.api->x25519_keygen(er_priv, er_pub)) return;
-        wg_kdf(C, er_pub, 32, C, nullptr, nullptr);
-        memcpy(tmp, H, 32); memcpy(tmp + 32, er_pub, 32);
-        blake2s(tmp, 64, H, 32);
-
-        if (!g_tor.api->x25519_shared(er_priv, e_i, ss)) return;
-        wg_kdf(C, ss, 32, C, nullptr, nullptr);
-        if (!g_tor.api->x25519_shared(er_priv, s_i, ss)) return;
-        wg_kdf(C, ss, 32, C, nullptr, nullptr);
-
-        uint8_t psk[32]{}, tau[32];
-        wg_kdf(C, psk, 32, C, tau, k);
-        memcpy(tmp, H, 32); memcpy(tmp + 32, tau, 32);
-        blake2s(tmp, 64, H, 32);
-
-        uint8_t resp[92]{};
-        resp[0] = 2;
-        uint32_t our_idx = g_next_wg_idx++;
-        wr32_le(resp + 4, our_idx);
-        wr32_le(resp + 8, cli_idx);
-        memcpy(resp + 12, er_pub, 32);
-        wg_aead_encrypt(k, 0, H, 32, nullptr, 0, resp + 44);
-
-        memcpy(mac1_in, kMac1L, 8); memcpy(mac1_in + 8, s_i, 32);
-        blake2s(mac1_in, 40, mac1_key, 32);
-        blake2s(resp, 60, resp + 60, 16, mac1_key, 32);
-
-        WgPeer &p = g_wg_peers[pidx];
-        p.our_idx = our_idx;
-        p.peer_idx = cli_idx;
-        memcpy(p.ep_ip, peer_ip, 4);
-        p.ep_port = peer_port;
-        p.tx_ctr = 0;
-        wg_kdf(C, nullptr, 0, p.key_recv, p.key_send, nullptr);
-        p.session_valid = true;
-
-        int sent = g_tor.api->udp_sendto(g_tor.wg_udp, resp, sizeof(resp), peer_ip, peer_port);
-        if (sent > 0) g_tor.wg_tx_bytes += (uint64_t)sent;
-        g_tor.api->log("INFO", "tor", "WireGuard VPN peer handshake complete");
-    } else if (type == 4 && len >= 32) {
-        uint32_t ridx = rd32_le(buf + 4);
-        int pidx = -1;
-        for (unsigned i = 0; i < MaxWgPeers; ++i) {
-            if (g_wg_peers[i].used && g_wg_peers[i].session_valid && g_wg_peers[i].our_idx == ridx) {
-                pidx = (int)i; break;
-            }
-        }
-        if (pidx < 0) return;
-        uint64_t ctr = rd64_le(buf + 8);
-        uint8_t pt[1500];
-        if (!wg_aead_decrypt(g_wg_peers[pidx].key_recv, ctr, nullptr, 0, buf + 16, len - 16, pt)) return;
-        memcpy(g_wg_peers[pidx].ep_ip, peer_ip, 4);
-        g_wg_peers[pidx].ep_port = peer_port;
-        unsigned ptlen = len - 32;
-        if (ptlen >= 20) wg_handle_ip(pidx, pt, ptlen);
-    }
+static void ike_send_pkt(int sock, bool natt, const uint8_t *ike_msg, unsigned len,
+                         const uint8_t peer_ip[4], uint16_t peer_port) {
+    if (sock < 0 || len > 1400) return;
+    uint8_t buf[1410]{};
+    unsigned off = 0;
+    if (natt) { memset(buf, 0, 4); off = 4; }
+    memcpy(buf + off, ike_msg, len);
+    int sent = g_tor.api->udp_sendto(sock, buf, off + len, peer_ip, peer_port);
+    if (sent > 0) g_tor.vpn_tx_bytes += (uint64_t)sent;
 }
 
-static void wg_worker_task(void *) {
-    g_tor.wg_alive = true;
+static unsigned ike_build_sk_reply(IkeSession &sess, uint8_t exch, uint32_t msg_id,
+                                   uint8_t first_inner_pt, const uint8_t *inner, unsigned inner_len,
+                                   uint8_t *out, unsigned cap) {
+    if (28u + 4u + 8u + inner_len + 4u + 16u > cap) return 0;
+    memcpy(out, sess.spii, 8);
+    memcpy(out + 8, sess.spir, 8);
+    out[16] = 46; // SK
+    out[17] = 0x20;
+    out[18] = exch;
+    out[19] = 0x20; // Response flag
+    wr32(out + 20, msg_id);
+
+    uint8_t pt[1200];
+    if (inner_len) memcpy(pt, inner, inner_len);
+    unsigned pad_len = (4u - ((inner_len + 1u) & 3u)) & 3u;
+    for (unsigned i = 0; i < pad_len; ++i) pt[inner_len + i] = 0;
+    pt[inner_len + pad_len] = (uint8_t)pad_len;
+    unsigned pt_len = inner_len + pad_len + 1u;
+
+    unsigned sk_len = 4u + 8u + pt_len + 16u;
+    unsigned tot_len = 28u + sk_len;
+    wr32(out + 24, tot_len);
+
+    out[28] = first_inner_pt;
+    out[29] = 0;
+    wr16(out + 30, (uint16_t)sk_len);
+    g_tor.api->random_bytes(out + 32, 8); // IV
+
+    uint8_t nonce[12];
+    memcpy(nonce, sess.sk_er + 32, 4);
+    memcpy(nonce + 4, out + 32, 8);
+    if (!g_tor.api->aes_gcm_encrypt(sess.sk_er, nonce, 12, out, 32, pt, pt_len, out + 40, out + 40 + pt_len)) return 0;
+    return tot_len;
+}
+
+static void ike_handle_sa_init(const uint8_t *msg, unsigned len, int sock, bool natt,
+                               const uint8_t peer_ip[4], uint16_t peer_port) {
+    if (len < 32 || len > 1024) return;
+    uint8_t np = msg[16];
+    unsigned pos = 28;
+    const uint8_t *ke_p = nullptr; unsigned ke_len = 0;
+    const uint8_t *ni_p = nullptr; unsigned ni_len = 0;
+    uint8_t chosen_prop = 1;
+    bool sa_ok = false;
+
+    while (np != 0 && pos + 4 <= len) {
+        uint8_t next_np = msg[pos];
+        uint16_t plen = rd16(msg + pos + 2);
+        if (plen < 4 || pos + plen > len) return;
+        const uint8_t *pl = msg + pos + 4;
+        unsigned dlen = plen - 4u;
+        if (np == 33 && dlen >= 8) { // SA
+            unsigned ppos = 0;
+            while (ppos + 8 <= dlen) {
+                uint8_t last = pl[ppos];
+                uint16_t prop_len = rd16(pl + ppos + 2);
+                if (prop_len < 8 || ppos + prop_len > dlen) break;
+                uint8_t pnum = pl[ppos + 4];
+                uint8_t proto = pl[ppos + 5];
+                uint8_t spi_sz = pl[ppos + 6];
+                uint8_t ntrans = pl[ppos + 7];
+                if (proto == 1 && 8u + spi_sz <= prop_len) {
+                    bool has_gcm256 = false, has_prf256 = false, has_dh19 = false;
+                    unsigned tpos = ppos + 8u + spi_sz;
+                    for (unsigned ti = 0; ti < ntrans && tpos + 8 <= ppos + prop_len; ++ti) {
+                        uint16_t tlen = rd16(pl + tpos + 2);
+                        if (tlen < 8 || tpos + tlen > ppos + prop_len) break;
+                        uint8_t ttype = pl[tpos + 4];
+                        uint16_t tid = rd16(pl + tpos + 6);
+                        if (ttype == 1 && tid == 20) {
+                            if (tlen >= 12 && rd16(pl + tpos + 8) == 0x800Eu && rd16(pl + tpos + 10) == 256) has_gcm256 = true;
+                        } else if (ttype == 3 && tid == 5) has_prf256 = true;
+                        else if (ttype == 4 && tid == 19) has_dh19 = true;
+                        tpos += tlen;
+                    }
+                    if (has_gcm256 && has_prf256 && has_dh19 && !sa_ok) {
+                        chosen_prop = pnum;
+                        sa_ok = true;
+                    }
+                }
+                ppos += prop_len;
+                if (last == 0) break;
+            }
+        } else if (np == 34 && dlen >= 68) { // KE
+            if (rd16(pl) == 19) { ke_p = pl + 4; ke_len = dlen - 4u; }
+        } else if (np == 40 && dlen >= 16) { // Nonce
+            ni_p = pl; ni_len = dlen > 64u ? 64u : dlen;
+        }
+        np = next_np;
+        pos += plen;
+    }
+
+    if (!sa_ok || !ke_p || ke_len != 64 || !ni_p) {
+        g_tor.api->log("WARN", "tor", "IKE_SA_INIT rejected (need AES-256-GCM / SHA2-256 / ECP-256)");
+        return;
+    }
+
+    uint8_t peer_pub65[65];
+    peer_pub65[0] = 0x04;
+    memcpy(peer_pub65 + 1, ke_p, 64);
+    uint8_t our_priv[32]{}, our_pub65[65]{}, shared[32]{};
+    if (!g_tor.api->ecdh_p256_keygen(our_priv, our_pub65)) return;
+    if (!g_tor.api->ecdh_p256_shared(our_priv, peer_pub65, shared)) return;
+
+    int sidx = -1;
+    for (unsigned i = 0; i < MaxIkeSessions; ++i) {
+        if (g_ike_sessions[i].used && memcmp(g_ike_sessions[i].spii, msg, 8) == 0) { sidx = (int)i; break; }
+    }
+    if (sidx < 0) {
+        for (unsigned i = 0; i < MaxIkeSessions; ++i) {
+            if (!g_ike_sessions[i].used) { sidx = (int)i; break; }
+        }
+    }
+    if (sidx < 0) sidx = 0;
+
+    IkeSession &sess = g_ike_sessions[sidx];
+    memset(&sess, 0, sizeof(sess));
+    sess.used = true;
+    sess.use_natt = natt;
+    memcpy(sess.spii, msg, 8);
+    g_tor.api->random_bytes(sess.spir, 8);
+    memcpy(sess.ep_ip, peer_ip, 4);
+    sess.ep_port = peer_port;
+    memcpy(sess.ni, ni_p, ni_len);
+    sess.ni_len = ni_len;
+    g_tor.api->random_bytes(sess.nr, 32);
+    memcpy(sess.init_req_pkt, msg, len);
+    sess.init_req_len = len;
+
+    uint8_t ninr[96], skeyseed[32], seed[112], keymat[168];
+    memcpy(ninr, sess.ni, sess.ni_len);
+    memcpy(ninr + sess.ni_len, sess.nr, 32);
+    g_tor.api->hmac_sha256(ninr, sess.ni_len + 32u, shared, 32, skeyseed);
+
+    memcpy(seed, ninr, sess.ni_len + 32u);
+    memcpy(seed + sess.ni_len + 32u, sess.spii, 8);
+    memcpy(seed + sess.ni_len + 40u, sess.spir, 8);
+    prf_plus_sha256(skeyseed, 32, seed, sess.ni_len + 48u, keymat, sizeof(keymat));
+
+    memcpy(sess.sk_d,  keymat, 32);
+    memcpy(sess.sk_ei, keymat + 32, 36);
+    memcpy(sess.sk_er, keymat + 68, 36);
+    memcpy(sess.sk_pi, keymat + 104, 32);
+    memcpy(sess.sk_pr, keymat + 136, 32);
+    sess.ike_valid = true;
+
+    // Build IKE_SA_INIT response: SAr1 + KEr + Nr + N(NAT_DETECTION_SOURCE_IP) + N(NAT_DETECTION_DESTINATION_IP)
+    uint8_t *r = sess.init_resp_pkt;
+    memcpy(r, sess.spii, 8);
+    memcpy(r + 8, sess.spir, 8);
+    r[16] = 33; r[17] = 0x20; r[18] = 34; r[19] = 0x20;
+    wr32(r + 20, 0);
+    unsigned o = 28;
+
+    // SA (4-byte hdr + 8-byte proposal + 12-byte ENCR + 8-byte PRF + 8-byte DH = 40 bytes)
+    r[o++] = 34; r[o++] = 0; wr16(r + o, 40); o += 2;
+    r[o++] = 0; r[o++] = 0; wr16(r + o, 36); o += 2;
+    r[o++] = chosen_prop; r[o++] = 1; r[o++] = 0; r[o++] = 3;
+    r[o++] = 3; r[o++] = 0; wr16(r + o, 12); o += 2; r[o++] = 1; r[o++] = 0; wr16(r + o, 20); o += 2; wr16(r + o, 0x800Eu); o += 2; wr16(r + o, 256); o += 2;
+    r[o++] = 3; r[o++] = 0; wr16(r + o, 8); o += 2; r[o++] = 3; r[o++] = 0; wr16(r + o, 5); o += 2;
+    r[o++] = 0; r[o++] = 0; wr16(r + o, 8); o += 2; r[o++] = 4; r[o++] = 0; wr16(r + o, 19); o += 2;
+
+    // KE (4 + 4 + 64 = 72 bytes)
+    r[o++] = 40; r[o++] = 0; wr16(r + o, 72); o += 2;
+    wr16(r + o, 19); o += 2; wr16(r + o, 0); o += 2;
+    memcpy(r + o, our_pub65 + 1, 64); o += 64;
+
+    // Nonce (4 + 32 = 36 bytes)
+    r[o++] = 41; r[o++] = 0; wr16(r + o, 36); o += 2;
+    memcpy(r + o, sess.nr, 32); o += 32;
+
+    // NAT_DETECTION_SOURCE_IP (16388) + NAT_DETECTION_DESTINATION_IP (16389)
+    // Supply non-matching digests so the client always uses NAT-T UDP :4500 even on LAN
+    uint8_t nat_dig[32];
+    g_tor.api->hmac_sha256(sess.spir, 8, sess.spii, 8, nat_dig);
+    r[o++] = 41; r[o++] = 0; wr16(r + o, 28); o += 2;
+    r[o++] = 0; r[o++] = 0; wr16(r + o, 16388); o += 2;
+    memcpy(r + o, nat_dig, 20); o += 20;
+
+    r[o++] = 0; r[o++] = 0; wr16(r + o, 28); o += 2;
+    r[o++] = 0; r[o++] = 0; wr16(r + o, 16389); o += 2;
+    memcpy(r + o, nat_dig + 4, 20); o += 20;
+
+    wr32(r + 24, o);
+    sess.init_resp_len = o;
+    ike_send_pkt(sock, natt, r, o, peer_ip, peer_port);
+}
+
+static void ike_handle_encrypted(const uint8_t *msg, unsigned len, int sock, bool natt,
+                                 const uint8_t peer_ip[4], uint16_t peer_port) {
+    if (len < 28 + 4 + 8 + 1 + 16 || msg[16] != 46) return;
+    int sidx = -1;
+    for (unsigned i = 0; i < MaxIkeSessions; ++i) {
+        if (g_ike_sessions[i].used && g_ike_sessions[i].ike_valid &&
+            memcmp(g_ike_sessions[i].spii, msg, 8) == 0 &&
+            memcmp(g_ike_sessions[i].spir, msg + 8, 8) == 0) {
+            sidx = (int)i; break;
+        }
+    }
+    if (sidx < 0) return;
+    IkeSession &sess = g_ike_sessions[sidx];
+
+    uint8_t inner_np = msg[28];
+    uint16_t sk_len = rd16(msg + 30);
+    if (sk_len < 4 + 8 + 1 + 16 || 28u + sk_len > len) return;
+
+    uint8_t nonce[12];
+    memcpy(nonce, sess.sk_ei + 32, 4);
+    memcpy(nonce + 4, msg + 32, 8);
+    unsigned ct_len = sk_len - 4u - 8u - 16u;
+    uint8_t pt[1200];
+    if (ct_len > sizeof(pt)) return;
+    if (!g_tor.api->aes_gcm_decrypt(sess.sk_ei, nonce, 12, msg, 32, msg + 40, ct_len, msg + 40 + ct_len, pt)) return;
+
+    uint8_t pad_len = pt[ct_len - 1];
+    if (ct_len < 1u + pad_len) return;
+    unsigned pt_len = ct_len - 1u - pad_len;
+
+    memcpy(sess.ep_ip, peer_ip, 4);
+    sess.ep_port = peer_port;
+    sess.use_natt = natt;
+    uint8_t exch = msg[18];
+    uint32_t msg_id = rd32(msg + 20);
+
+    if (exch == 37) { // INFORMATIONAL
+        uint8_t np = inner_np;
+        unsigned pos = 0;
+        while (np != 0 && pos + 4 <= pt_len) {
+            uint8_t next_np = pt[pos];
+            uint16_t plen = rd16(pt + pos + 2);
+            if (plen < 4 || pos + plen > pt_len) break;
+            if (np == 42 && plen >= 8 && pt[pos + 4] == 1) { // Delete IKE SA
+                sess.used = false; sess.ike_valid = false; sess.esp_valid = false;
+            }
+            np = next_np;
+            pos += plen;
+        }
+        uint8_t rep[128];
+        unsigned rlen = ike_build_sk_reply(sess, 37, msg_id, 0, nullptr, 0, rep, sizeof(rep));
+        if (rlen) ike_send_pkt(sock, natt, rep, rlen, peer_ip, peer_port);
+        return;
+    }
+
+    if (exch != 35) return; // IKE_AUTH
+
+    const uint8_t *idi_body = nullptr; unsigned idi_len = 0;
+    const uint8_t *auth_data = nullptr; unsigned auth_len = 0; uint8_t auth_method = 0;
+    uint8_t cli_esp_spi[4]{};
+    uint8_t child_prop_num = 1;
+    bool child_sa_ok = false, has_cp = false;
+    bool ts_0_all = false;
+
+    uint8_t np = inner_np;
+    unsigned pos = 0;
+    while (np != 0 && pos + 4 <= pt_len) {
+        uint8_t next_np = pt[pos];
+        uint16_t plen = rd16(pt + pos + 2);
+        if (plen < 4 || pos + plen > pt_len) return;
+        const uint8_t *pl = pt + pos + 4;
+        unsigned dlen = plen - 4u;
+        if (np == 35 && dlen >= 4) { // IDi
+            idi_body = pl; idi_len = dlen;
+        } else if (np == 39 && dlen >= 8) { // AUTH
+            auth_method = pl[0];
+            auth_data = pl + 4;
+            auth_len = dlen - 4u;
+        } else if (np == 47) { // CP
+            has_cp = true;
+        } else if (np == 44 && dlen >= 16) { // TSi
+            if (dlen >= 24 && pl[8] == 7 && memcmp(pl + 16, "\x00\x00\x00\x00\xff\xff\xff\xff", 8) == 0) ts_0_all = true;
+        } else if (np == 33 && dlen >= 12) { // SAi2
+            unsigned ppos = 0;
+            while (ppos + 8 <= dlen) {
+                uint8_t last = pl[ppos];
+                uint16_t prop_len = rd16(pl + ppos + 2);
+                if (prop_len < 8 || ppos + prop_len > dlen) break;
+                uint8_t pnum = pl[ppos + 4];
+                uint8_t proto = pl[ppos + 5];
+                uint8_t spi_sz = pl[ppos + 6];
+                uint8_t ntrans = pl[ppos + 7];
+                if (proto == 3 && spi_sz == 4 && 12u <= prop_len) {
+                    bool has_gcm256 = false;
+                    unsigned tpos = ppos + 12u;
+                    for (unsigned ti = 0; ti < ntrans && tpos + 8 <= ppos + prop_len; ++ti) {
+                        uint16_t tlen = rd16(pl + tpos + 2);
+                        if (tlen < 8 || tpos + tlen > ppos + prop_len) break;
+                        if (pl[tpos + 4] == 1 && rd16(pl + tpos + 6) == 20 &&
+                            tlen >= 12 && rd16(pl + tpos + 8) == 0x800Eu && rd16(pl + tpos + 10) == 256) {
+                            has_gcm256 = true;
+                        }
+                        tpos += tlen;
+                    }
+                    if (has_gcm256 && !child_sa_ok) {
+                        child_prop_num = pnum;
+                        memcpy(cli_esp_spi, pl + ppos + 8, 4);
+                        child_sa_ok = true;
+                    }
+                }
+                ppos += prop_len;
+                if (last == 0) break;
+            }
+        }
+        np = next_np;
+        pos += plen;
+    }
+
+    if (!idi_body || !auth_data || auth_method != 2 || auth_len != 32 || !child_sa_ok) {
+        g_tor.api->log("WARN", "tor", "IKE_AUTH rejected (missing PSK AUTH or AES-256-GCM Child SA)");
+        return;
+    }
+
+    // Verify PSK AUTH = prf(prf(PSK, "Key Pad for IKEv2"), init_req_pkt | Nr | prf(SK_pi, IDi))
+    uint8_t key_pad[32], mac_idi[32], expected_auth[32];
+    g_tor.api->hmac_sha256(g_tor.ike_psk, (unsigned)strlen(g_tor.ike_psk), "Key Pad for IKEv2", 17, key_pad);
+    g_tor.api->hmac_sha256(sess.sk_pi, 32, idi_body, idi_len, mac_idi);
+
+    uint8_t signed_i[1024 + 32 + 32];
+    memcpy(signed_i, sess.init_req_pkt, sess.init_req_len);
+    memcpy(signed_i + sess.init_req_len, sess.nr, 32);
+    memcpy(signed_i + sess.init_req_len + 32, mac_idi, 32);
+    g_tor.api->hmac_sha256(key_pad, 32, signed_i, sess.init_req_len + 64u, expected_auth);
+    if (memcmp(expected_auth, auth_data, 32) != 0) {
+        g_tor.api->log("WARN", "tor", "IKE_AUTH PSK verification failed");
+        return;
+    }
+
+    // Derive Child SA ESP keys (RFC 7296 Sec 2.17): prf+(SK_d, Ni | Nr)
+    uint8_t ninr[96], child_km[72];
+    memcpy(ninr, sess.ni, sess.ni_len);
+    memcpy(ninr + sess.ni_len, sess.nr, 32);
+    prf_plus_sha256(sess.sk_d, 32, ninr, sess.ni_len + 32u, child_km, sizeof(child_km));
+
+    memcpy(sess.esp_key_in, child_km, 36);
+    memcpy(sess.esp_key_out, child_km + 36, 36);
+    sess.esp_spi_out = rd32(cli_esp_spi);
+    uint8_t rspi[4];
+    g_tor.api->random_bytes(rspi, 4);
+    sess.esp_spi_in = rd32(rspi);
+    if (sess.esp_spi_in == 0) sess.esp_spi_in = 0x50585431u;
+    sess.esp_seq_out = 0;
+    sess.esp_valid = true;
+
+    // Responder IDr = ID_FQDN "pixelos.tor" (15 bytes)
+    static const char kServerId[] = "pixelos.tor";
+    uint8_t idr_body[4 + 11]{};
+    idr_body[0] = 2; // ID_FQDN
+    memcpy(idr_body + 4, kServerId, 11);
+
+    uint8_t mac_idr[32], resp_auth[32], signed_r[512 + 64 + 32];
+    g_tor.api->hmac_sha256(sess.sk_pr, 32, idr_body, sizeof(idr_body), mac_idr);
+    memcpy(signed_r, sess.init_resp_pkt, sess.init_resp_len);
+    memcpy(signed_r + sess.init_resp_len, sess.ni, sess.ni_len);
+    memcpy(signed_r + sess.init_resp_len + sess.ni_len, mac_idr, 32);
+    g_tor.api->hmac_sha256(key_pad, 32, signed_r, sess.init_resp_len + sess.ni_len + 32u, resp_auth);
+
+    // Build inner payloads: IDr(36), AUTH(39), [CP(47)], SAr2(33), TSi(44), TSr(45)
+    uint8_t inner[512]{};
+    unsigned io = 0;
+
+    // IDr (4 + 15 = 19)
+    inner[io++] = 39; inner[io++] = 0; wr16(inner + io, 19); io += 2;
+    memcpy(inner + io, idr_body, 15); io += 15;
+
+    // AUTH (4 + 4 + 32 = 40)
+    inner[io++] = has_cp ? 47 : 33; inner[io++] = 0; wr16(inner + io, 40); io += 2;
+    inner[io++] = 2; inner[io++] = 0; inner[io++] = 0; inner[io++] = 0;
+    memcpy(inner + io, resp_auth, 32); io += 32;
+
+    if (has_cp) {
+        // CP CFG_REPLY (4 + 4 + 3*(4+4) = 32 bytes)
+        inner[io++] = 33; inner[io++] = 0; wr16(inner + io, 32); io += 2;
+        inner[io++] = 2; inner[io++] = 0; inner[io++] = 0; inner[io++] = 0; // CFG_REPLY
+        wr16(inner + io, 1); io += 2; wr16(inner + io, 4); io += 2; // INTERNAL_IP4_ADDRESS 10.66.0.2
+        inner[io++] = 10; inner[io++] = 66; inner[io++] = 0; inner[io++] = 2;
+        wr16(inner + io, 2); io += 2; wr16(inner + io, 4); io += 2; // INTERNAL_IP4_NETMASK 255.255.255.0
+        inner[io++] = 255; inner[io++] = 255; inner[io++] = 255; inner[io++] = 0;
+        wr16(inner + io, 3); io += 2; wr16(inner + io, 4); io += 2; // INTERNAL_IP4_DNS 10.66.0.1
+        inner[io++] = 10; inner[io++] = 66; inner[io++] = 0; inner[io++] = 1;
+    }
+
+    // SAr2 (4 + 12 + 12 + 8 = 36 bytes)
+    inner[io++] = 44; inner[io++] = 0; wr16(inner + io, 36); io += 2;
+    inner[io++] = 0; inner[io++] = 0; wr16(inner + io, 32); io += 2;
+    inner[io++] = child_prop_num; inner[io++] = 3; inner[io++] = 4; inner[io++] = 2;
+    wr32(inner + io, sess.esp_spi_in); io += 4;
+    inner[io++] = 3; inner[io++] = 0; wr16(inner + io, 12); io += 2; inner[io++] = 1; inner[io++] = 0; wr16(inner + io, 20); io += 2; wr16(inner + io, 0x800Eu); io += 2; wr16(inner + io, 256); io += 2;
+    inner[io++] = 0; inner[io++] = 0; wr16(inner + io, 8); io += 2; inner[io++] = 5; inner[io++] = 0; wr16(inner + io, 0); io += 2;
+
+    // TSi (4 + 4 + 16 = 24 bytes)
+    inner[io++] = 45; inner[io++] = 0; wr16(inner + io, 24); io += 2;
+    inner[io++] = 1; inner[io++] = 0; inner[io++] = 0; inner[io++] = 0;
+    inner[io++] = 7; inner[io++] = 0; wr16(inner + io, 16); io += 2;
+    wr16(inner + io, 0); io += 2; wr16(inner + io, 65535); io += 2;
+    if (has_cp || !ts_0_all) {
+        inner[io++] = 10; inner[io++] = 66; inner[io++] = 0; inner[io++] = 2;
+        inner[io++] = 10; inner[io++] = 66; inner[io++] = 0; inner[io++] = 2;
+    } else {
+        memset(inner + io, 0, 4); io += 4;
+        memset(inner + io, 0xFF, 4); io += 4;
+    }
+
+    // TSr (4 + 4 + 16 = 24 bytes)
+    inner[io++] = 0; inner[io++] = 0; wr16(inner + io, 24); io += 2;
+    inner[io++] = 1; inner[io++] = 0; inner[io++] = 0; inner[io++] = 0;
+    inner[io++] = 7; inner[io++] = 0; wr16(inner + io, 16); io += 2;
+    wr16(inner + io, 0); io += 2; wr16(inner + io, 65535); io += 2;
+    memset(inner + io, 0, 4); io += 4;
+    memset(inner + io, 0xFF, 4); io += 4;
+
+    uint8_t rep[700];
+    unsigned rlen = ike_build_sk_reply(sess, 35, msg_id, 36, inner, io, rep, sizeof(rep));
+    if (rlen) ike_send_pkt(sock, natt, rep, rlen, peer_ip, peer_port);
+    g_tor.api->log("INFO", "tor", "IKEv2/IPsec NAT-T VPN session established");
+}
+
+static void ike_handle_esp(const uint8_t *buf, unsigned len, const uint8_t peer_ip[4], uint16_t peer_port) {
+    if (len < 32) return;
+    uint32_t spi = rd32(buf);
+    int sidx = -1;
+    for (unsigned i = 0; i < MaxIkeSessions; ++i) {
+        if (g_ike_sessions[i].used && g_ike_sessions[i].esp_valid && g_ike_sessions[i].esp_spi_in == spi) {
+            sidx = (int)i; break;
+        }
+    }
+    if (sidx < 0) return;
+    IkeSession &sess = g_ike_sessions[sidx];
+    unsigned ct_len = len - 16u - 16u;
+    uint8_t pt[1500];
+    if (ct_len > sizeof(pt) || ct_len < 2) return;
+
+    uint8_t nonce[12];
+    memcpy(nonce, sess.esp_key_in + 32, 4);
+    memcpy(nonce + 4, buf + 8, 8);
+    if (!g_tor.api->aes_gcm_decrypt(sess.esp_key_in, nonce, 12, buf, 8, buf + 16, ct_len, buf + 16 + ct_len, pt)) return;
+
+    uint8_t pad_len = pt[ct_len - 2];
+    uint8_t next_hdr = pt[ct_len - 1];
+    if (ct_len < 2u + pad_len) return;
+    unsigned ip_len = ct_len - 2u - pad_len;
+
+    memcpy(sess.ep_ip, peer_ip, 4);
+    sess.ep_port = peer_port;
+    if (next_hdr == 4 && ip_len >= 20) vpn_handle_ip(sidx, pt, ip_len);
+}
+
+static void ike_handle_packet(const uint8_t *buf, unsigned len, int sock, bool is_4500,
+                              const uint8_t peer_ip[4], uint16_t peer_port) {
+    if (len == 0) return;
+    g_tor.vpn_rx_bytes += (uint64_t)len;
+    if (is_4500) {
+        if (len == 1 && buf[0] == 0xFF) return; // NAT-T keepalive
+        if (len >= 32 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0) {
+            buf += 4; len -= 4;
+        } else {
+            ike_handle_esp(buf, len, peer_ip, peer_port);
+            return;
+        }
+    }
+    if (len < 28 || (buf[17] & 0xF0u) != 0x20u) return;
+    uint8_t exch = buf[18];
+    if (exch == 34) ike_handle_sa_init(buf, len, sock, is_4500, peer_ip, peer_port);
+    else if (exch == 35 || exch == 37) ike_handle_encrypted(buf, len, sock, is_4500, peer_ip, peer_port);
+}
+
+static void ike_worker_task(void *) {
+    g_tor.ike_alive = true;
     uint8_t buf[1600];
     while (!g_tor.stopping) {
         if (!g_tor.running || !g_tor.api->net_is_up()) {
-            if (g_tor.wg_udp >= 0) { g_tor.api->udp_close(g_tor.wg_udp); g_tor.wg_udp = -1; }
+            if (g_tor.ike_udp_500 >= 0) { g_tor.api->udp_close(g_tor.ike_udp_500); g_tor.ike_udp_500 = -1; }
+            if (g_tor.ike_udp_4500 >= 0) { g_tor.api->udp_close(g_tor.ike_udp_4500); g_tor.ike_udp_4500 = -1; }
             g_tor.api->msleep(200);
             continue;
         }
-        if (g_tor.wg_udp < 0) {
-            g_tor.wg_udp = g_tor.api->udp_bind(g_tor.wg_port);
-            if (g_tor.wg_udp < 0) { g_tor.api->msleep(1000); continue; }
-        }
+        if (g_tor.ike_udp_500 < 0) g_tor.ike_udp_500 = g_tor.api->udp_bind(500);
+        if (g_tor.ike_udp_4500 < 0) g_tor.ike_udp_4500 = g_tor.api->udp_bind(4500);
+        if (g_tor.ike_udp_500 < 0 && g_tor.ike_udp_4500 < 0) { g_tor.api->msleep(1000); continue; }
+
+        bool did_work = false;
         uint8_t pip[4]{}; uint16_t pport = 0;
-        int n = g_tor.api->udp_recvfrom(g_tor.wg_udp, buf, sizeof(buf), pip, &pport, 1);
-        if (n > 0) wg_handle_packet(buf, (unsigned)n, pip, pport);
-        else g_tor.api->msleep(5);
+        if (g_tor.ike_udp_500 >= 0) {
+            int n = g_tor.api->udp_recvfrom(g_tor.ike_udp_500, buf, sizeof(buf), pip, &pport, 1);
+            if (n > 0) { ike_handle_packet(buf, (unsigned)n, g_tor.ike_udp_500, false, pip, pport); did_work = true; }
+        }
+        if (g_tor.ike_udp_4500 >= 0) {
+            int n = g_tor.api->udp_recvfrom(g_tor.ike_udp_4500, buf, sizeof(buf), pip, &pport, 1);
+            if (n > 0) { ike_handle_packet(buf, (unsigned)n, g_tor.ike_udp_4500, true, pip, pport); did_work = true; }
+        }
+        if (!did_work) g_tor.api->msleep(5);
     }
-    if (g_tor.wg_udp >= 0) { g_tor.api->udp_close(g_tor.wg_udp); g_tor.wg_udp = -1; }
-    g_tor.wg_alive = false;
+    if (g_tor.ike_udp_500 >= 0) { g_tor.api->udp_close(g_tor.ike_udp_500); g_tor.ike_udp_500 = -1; }
+    if (g_tor.ike_udp_4500 >= 0) { g_tor.api->udp_close(g_tor.ike_udp_4500); g_tor.ike_udp_4500 = -1; }
+    g_tor.ike_alive = false;
 }
 
 static void pump_or_and_streams() {
@@ -1751,16 +1851,16 @@ static void pump_or_and_streams() {
                             if (rcmd == RELAY_CONNECTED) {
                                 s.connected = true;
                                 if (s.is_wg) {
-                                    wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
-                                                    s.srv_seq++, s.cli_seq, 0x12, nullptr, 0);
+                                    vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                                     s.srv_seq++, s.cli_seq, 0x12, nullptr, 0);
                                 } else {
                                     const uint8_t ok_rep[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
                                     tcp_send_all(s.client_sock, ok_rep, 10);
                                 }
                             } else if (rcmd == RELAY_DATA) {
                                 if (s.is_wg) {
-                                    wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
-                                                    s.srv_seq, s.cli_seq, 0x18, pl + 11, rlen);
+                                    vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                                     s.srv_seq, s.cli_seq, 0x18, pl + 11, rlen);
                                     s.srv_seq += rlen;
                                 } else {
                                     tcp_send_all(s.client_sock, pl + 11, rlen);
@@ -1775,8 +1875,8 @@ static void pump_or_and_streams() {
                                 }
                             } else if (rcmd == RELAY_END) {
                                 if (s.is_wg) {
-                                    wg_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
-                                                    s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
+                                    vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                                     s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
                                 } else {
                                     g_tor.api->tcp_close(s.client_sock);
                                 }
@@ -1982,51 +2082,40 @@ static int http_tor(void *, const char *method, const char *subpath,
     (void)body_len;
     unsigned cap = *out_len;
     *content_type = "application/json";
-    if (strcmp(subpath, "/wg_profile") == 0) {
-        uint8_t cpriv[32]{}, cpub[32]{};
-        if (!g_tor.api->x25519_keygen(cpriv, cpub)) {
-            int n = snprintf(out, cap, "{\"apiVersion\":1,\"ok\":false,\"error\":\"Keygen failed\"}");
-            *out_len = n > 0 ? (unsigned)n : 0u;
-            return 500;
-        }
-        wg_add_peer_pub(cpub);
-        char cpriv_b64[64]{}, spub_b64[64]{};
-        b64_encode(cpriv, 32, cpriv_b64);
-        b64_encode(g_tor.wg_pub, 32, spub_b64);
+    if (strcmp(subpath, "/ikev2_profile") == 0) {
         int n = snprintf(out, cap,
-                 "{\"apiVersion\":1,\"ok\":true,\"privateKey\":\"%s\",\"serverPubKey\":\"%s\","
-                 "\"wgPort\":%u,\"address\":\"10.66.0.2/32\",\"dns\":\"10.66.0.1\",\"allowedIps\":\"0.0.0.0/0\"}",
-                 cpriv_b64, spub_b64, (unsigned)g_tor.wg_port);
+                 "{\"apiVersion\":1,\"ok\":true,\"psk\":\"%s\",\"serverId\":\"pixelos.tor\","
+                 "\"clientId\":\"pixelos-client\",\"ikePort\":500,\"nattPort\":4500,"
+                 "\"address\":\"10.66.0.2\",\"dns\":\"10.66.0.1\"}",
+                 g_tor.ike_psk);
         *out_len = n > 0 ? (unsigned)n : 0u;
         return 200;
     }
 
     if (strcmp(subpath, "/status") == 0 || strcmp(subpath, "/") == 0) {
         g_tor.api->mutex_lock(g_tor.mtx);
-        char h0[48]{}, h1[48]{}, h2[48]{}, spub_b64[64]{};
-        b64_encode(g_tor.wg_pub, 32, spub_b64);
-        unsigned wpeers = 0, wact = 0;
-        for (unsigned i = 0; i < MaxWgPeers; ++i) {
-            if (g_wg_peers[i].used) { wpeers++; if (g_wg_peers[i].session_valid) wact++; }
+        char h0[48]{}, h1[48]{}, h2[48]{};
+        unsigned isess = 0, iact = 0;
+        for (unsigned i = 0; i < MaxIkeSessions; ++i) {
+            if (g_ike_sessions[i].used) { isess++; if (g_ike_sessions[i].esp_valid) iact++; }
         }
         if (g_tor.hop_count >= 1) snprintf(h0, sizeof(h0), "%s (%u.%u.%u.%u:%u)", g_tor.hops[0].node.nick, g_tor.hops[0].node.ip[0], g_tor.hops[0].node.ip[1], g_tor.hops[0].node.ip[2], g_tor.hops[0].node.ip[3], (unsigned)g_tor.hops[0].node.or_port);
         if (g_tor.hop_count >= 2) snprintf(h1, sizeof(h1), "%s (%u.%u.%u.%u:%u)", g_tor.hops[1].node.nick, g_tor.hops[1].node.ip[0], g_tor.hops[1].node.ip[1], g_tor.hops[1].node.ip[2], g_tor.hops[1].node.ip[3], (unsigned)g_tor.hops[1].node.or_port);
         if (g_tor.hop_count >= 3) snprintf(h2, sizeof(h2), "%s (%u.%u.%u.%u:%u)", g_tor.hops[2].node.nick, g_tor.hops[2].node.ip[0], g_tor.hops[2].node.ip[1], g_tor.hops[2].node.ip[2], g_tor.hops[2].node.ip[3], (unsigned)g_tor.hops[2].node.or_port);
         int n = snprintf(out, cap,
                  "{\"apiVersion\":1,\"running\":%s,\"mode\":\"%s\",\"state\":\"%s\","
-                 "\"detail\":\"%s\",\"lastError\":\"%s\",\"socksPort\":%u,\"wgPort\":%u,"
-                 "\"wgPubKey\":\"%s\",\"wgPeers\":%u,\"wgActive\":%u,"
+                 "\"detail\":\"%s\",\"lastError\":\"%s\",\"socksPort\":%u,\"ikePort\":500,\"nattPort\":4500,"
+                 "\"ikeSessions\":%u,\"ikeActive\":%u,"
                  "\"upstreamHost\":\"%s\",\"upstreamPort\":%u,\"hopCount\":%u,"
                  "\"hops\":[\"%s\",\"%s\",\"%s\"],\"bytesTx\":%llu,\"bytesRx\":%llu}",
                  g_tor.running ? "true" : "false",
                  g_tor.mode == MODE_SOCKS5 ? "socks5" : "direct",
                  g_tor.state_str, g_tor.detail, g_tor.last_error,
-                 (unsigned)g_tor.socks_port, (unsigned)g_tor.wg_port,
-                 spub_b64, wpeers, wact,
+                 (unsigned)g_tor.socks_port, isess, iact,
                  g_tor.upstream_host, (unsigned)g_tor.upstream_port,
                  g_tor.hop_count, h0, h1, h2,
-                 (unsigned long long)(g_tor.bytes_tx + g_tor.wg_tx_bytes),
-                 (unsigned long long)(g_tor.bytes_rx + g_tor.wg_rx_bytes));
+                 (unsigned long long)(g_tor.bytes_tx + g_tor.vpn_tx_bytes),
+                 (unsigned long long)(g_tor.bytes_rx + g_tor.vpn_rx_bytes));
         g_tor.api->mutex_unlock(g_tor.mtx);
         *out_len = n > 0 ? (unsigned)n : 0u;
         return 200;
@@ -2099,26 +2188,26 @@ int pixel_module_init(const PixelHostApi *api, PixelModuleHandle mod, const char
     g_tor.or_tcp = -1;
     g_tor.or_tls = -1;
     g_tor.socks_listener = -1;
-    g_tor.wg_udp = -1;
-    g_tor.wg_port = 51820;
+    g_tor.ike_udp_500 = -1;
+    g_tor.ike_udp_4500 = -1;
     g_tor.next_stream_id = 1;
     snprintf(g_tor.mod_dir, sizeof(g_tor.mod_dir), "%s", mod_dir ? mod_dir : "/opt/modules/tor");
     g_tor.mtx = api->mutex_create();
 
     load_config();
-    wg_load_or_create_keys();
+    ike_load_or_create_psk();
     g_tor.running = g_tor.auto_start;
     set_state(g_tor.running ? "starting" : "stopped",
-              g_tor.running ? "Tor + WireGuard VPN initialized" : "Tor stopped");
+              g_tor.running ? "Tor + IKEv2 VPN initialized" : "Tor stopped");
 
     api->register_command(mod, "tor", "Tor client control (status|start|stop|newnym|mode)", cmd_tor, nullptr);
-    api->register_service(mod, "tor", "Tor 3-hop OR / WireGuard VPN / SOCKS5", svc_state, svc_ctrl, nullptr);
+    api->register_service(mod, "tor", "Tor 3-hop OR / IKEv2 VPN / SOCKS5", svc_state, svc_ctrl, nullptr);
     api->register_http_route(mod, "/api/v1/ext/tor", http_tor, nullptr);
     api->register_widget(mod, "tor", "Tor Network", widget_tor, nullptr);
 
     api->task_spawn(tor_worker_task, nullptr, 32768, "mod-tor-or");
     api->task_spawn(socks_accept_task, nullptr, 16384, "mod-tor-socks");
-    api->task_spawn(wg_worker_task, nullptr, 24576, "mod-tor-wg");
+    api->task_spawn(ike_worker_task, nullptr, 24576, "mod-tor-ikev2");
     api->log("INFO", "tor", "Tor C++ module loaded");
     return 0;
 }
@@ -2132,11 +2221,15 @@ void pixel_module_deinit(PixelModuleHandle) {
         g_tor.api->tcp_close(g_tor.socks_listener);
         g_tor.socks_listener = -1;
     }
-    if (g_tor.wg_udp >= 0) {
-        g_tor.api->udp_close(g_tor.wg_udp);
-        g_tor.wg_udp = -1;
+    if (g_tor.ike_udp_500 >= 0) {
+        g_tor.api->udp_close(g_tor.ike_udp_500);
+        g_tor.ike_udp_500 = -1;
     }
-    for (int i = 0; i < 40 && (g_tor.worker_alive || g_tor.socks_alive || g_tor.wg_alive); ++i) {
+    if (g_tor.ike_udp_4500 >= 0) {
+        g_tor.api->udp_close(g_tor.ike_udp_4500);
+        g_tor.ike_udp_4500 = -1;
+    }
+    for (int i = 0; i < 40 && (g_tor.worker_alive || g_tor.socks_alive || g_tor.ike_alive); ++i) {
         g_tor.api->msleep(25);
     }
     if (g_tor.mtx) {

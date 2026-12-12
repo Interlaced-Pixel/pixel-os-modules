@@ -785,9 +785,16 @@ static bool ntor_finish(const RelayNode &node, const uint8_t priv[32], const uin
         };
         uint8_t rfc_ss[32]{};
         bool rfc_ok = g_tor.api->x25519_shared(kRfcPriv, kRfcPub, rfc_ss) && rfc_ss[0] == 0x4a && rfc_ss[1] == 0x5d;
-        char msg[160];
-        snprintf(msg, sizeof(msg), "ntor: auth mismatch rfc7748=%d (%02x%02x) exp=%02x%02x got=%02x%02x B=%02x%02x id=%02x%02x",
-                 rfc_ok ? 1 : 0, rfc_ss[0], rfc_ss[1],
+        uint8_t p1[32], u1[32], p2[32], u2[32], ss1[32], ss2[32];
+        bool kg_ok = g_tor.api->x25519_keygen(p1, u1) && g_tor.api->x25519_keygen(p2, u2) &&
+                     g_tor.api->x25519_shared(p1, u2, ss1) && g_tor.api->x25519_shared(p2, u1, ss2) &&
+                     memcmp(ss1, ss2, 32) == 0;
+        uint8_t hk[20]; memset(hk, 0x0b, 20);
+        uint8_t ho[32]{};
+        bool hm_ok = g_tor.api->hmac_sha256(hk, 20, "Hi There", 8, ho) && ho[0] == 0xb0 && ho[1] == 0x34;
+        char msg[192];
+        snprintf(msg, sizeof(msg), "ntor: nick=%s rfc=%d kg=%d hm=%d exp=%02x%02x got=%02x%02x B=%02x%02x id=%02x%02x",
+                 node.nick, rfc_ok ? 1 : 0, kg_ok ? 1 : 0, hm_ok ? 1 : 0,
                  expected_auth[0], expected_auth[1], auth[0], auth[1],
                  node.ntor_key[0], node.ntor_key[1], node.id[0], node.id[1]);
         g_tor.api->log("WARN", "tor", msg);

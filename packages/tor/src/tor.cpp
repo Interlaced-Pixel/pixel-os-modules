@@ -735,25 +735,19 @@ static bool ntor_build_onion_skin(const RelayNode &node, uint8_t priv[32], uint8
 
 static bool ntor_finish(const RelayNode &node, const uint8_t priv[32], const uint8_t pub[32],
                         const uint8_t created64[64], HopCrypto &hop) {
-    static const char kProtoId[] = "tor-ntor-curve25519-sha256-1";
-    static const char kTVerify[] = "tor-ntor-curve25519-sha256-1:verify";
-    static const char kTMac[]    = "tor-ntor-curve25519-sha256-1:mac";
-    static const char kTKey[]    = "tor-ntor-curve25519-sha256-1:key_extract";
-    static const char kMExpand[] = "tor-ntor-curve25519-sha256-1:key_expand";
+    static const char kProtoId[] = "ntor-curve25519-sha256-1";
+    static const char kTVerify[] = "ntor-curve25519-sha256-1:verify";
+    static const char kTMac[]    = "ntor-curve25519-sha256-1:mac";
+    static const char kTKey[]    = "ntor-curve25519-sha256-1:key_extract";
+    static const char kMExpand[] = "ntor-curve25519-sha256-1:key_expand";
 
     const uint8_t *Y = created64;
     const uint8_t *auth = created64 + 32;
     uint8_t xy[32], xb[32];
-    if (!g_tor.api->x25519_shared(priv, Y, xy)) {
-        g_tor.api->log("WARN", "tor", "ntor: x25519_shared(priv, Y) failed");
-        return false;
-    }
-    if (!g_tor.api->x25519_shared(priv, node.ntor_key, xb)) {
-        g_tor.api->log("WARN", "tor", "ntor: x25519_shared(priv, B) failed");
-        return false;
-    }
+    if (!g_tor.api->x25519_shared(priv, Y, xy)) return false;
+    if (!g_tor.api->x25519_shared(priv, node.ntor_key, xb)) return false;
 
-    uint8_t secret_input[32 + 32 + 20 + 32 + 32 + 32 + 28];
+    uint8_t secret_input[32 + 32 + 20 + 32 + 32 + 32 + 24];
     unsigned off = 0;
     memcpy(secret_input + off, xy, 32); off += 32;
     memcpy(secret_input + off, xb, 32); off += 32;
@@ -761,47 +755,25 @@ static bool ntor_finish(const RelayNode &node, const uint8_t priv[32], const uin
     memcpy(secret_input + off, node.ntor_key, 32); off += 32;
     memcpy(secret_input + off, pub, 32); off += 32;
     memcpy(secret_input + off, Y, 32); off += 32;
-    memcpy(secret_input + off, kProtoId, 28); off += 28;
+    memcpy(secret_input + off, kProtoId, 24); off += 24;
 
     uint8_t verify[32];
     if (!g_tor.api->hmac_sha256(kTVerify, sizeof(kTVerify) - 1, secret_input, off, verify)) return false;
 
-    uint8_t auth_input[32 + 20 + 32 + 32 + 32 + 28 + 6];
+    uint8_t auth_input[32 + 20 + 32 + 32 + 32 + 24 + 6];
     unsigned aoff = 0;
     memcpy(auth_input + aoff, verify, 32); aoff += 32;
     memcpy(auth_input + aoff, node.id, 20); aoff += 20;
     memcpy(auth_input + aoff, node.ntor_key, 32); aoff += 32;
     memcpy(auth_input + aoff, Y, 32); aoff += 32;
     memcpy(auth_input + aoff, pub, 32); aoff += 32;
-    memcpy(auth_input + aoff, kProtoId, 28); aoff += 28;
+    memcpy(auth_input + aoff, kProtoId, 24); aoff += 24;
     memcpy(auth_input + aoff, "Server", 6); aoff += 6;
 
     uint8_t expected_auth[32];
     if (!g_tor.api->hmac_sha256(kTMac, sizeof(kTMac) - 1, auth_input, aoff, expected_auth)) return false;
     if (memcmp(expected_auth, auth, 32) != 0) {
-        static const uint8_t kRfcPriv[32] = {
-            0x77,0x07,0x6d,0x0a,0x73,0x18,0xa5,0x7d,0x3c,0x16,0xc1,0x72,0x51,0xb2,0x66,0x45,
-            0xdf,0x4c,0x2f,0x87,0xeb,0xc0,0x99,0x2a,0xb1,0x77,0xfb,0xa5,0x1d,0xb9,0x2c,0x2a
-        };
-        static const uint8_t kRfcPub[32] = {
-            0xde,0x9e,0xdb,0x7d,0x7b,0x7d,0xc1,0xb4,0xd3,0x5b,0x61,0xc2,0xec,0xe4,0x35,0x37,
-            0x3f,0x83,0x43,0xc8,0x5b,0x78,0x67,0x4d,0xad,0xfc,0x7e,0x14,0x6f,0x88,0x2b,0x4f
-        };
-        uint8_t rfc_ss[32]{};
-        bool rfc_ok = g_tor.api->x25519_shared(kRfcPriv, kRfcPub, rfc_ss) && rfc_ss[0] == 0x4a && rfc_ss[1] == 0x5d;
-        uint8_t p1[32], u1[32], p2[32], u2[32], ss1[32], ss2[32];
-        bool kg_ok = g_tor.api->x25519_keygen(p1, u1) && g_tor.api->x25519_keygen(p2, u2) &&
-                     g_tor.api->x25519_shared(p1, u2, ss1) && g_tor.api->x25519_shared(p2, u1, ss2) &&
-                     memcmp(ss1, ss2, 32) == 0;
-        uint8_t hk[20]; memset(hk, 0x0b, 20);
-        uint8_t ho[32]{};
-        bool hm_ok = g_tor.api->hmac_sha256(hk, 20, "Hi There", 8, ho) && ho[0] == 0xb0 && ho[1] == 0x34;
-        char msg[192];
-        snprintf(msg, sizeof(msg), "ntor: nick=%s rfc=%d kg=%d hm=%d exp=%02x%02x got=%02x%02x B=%02x%02x id=%02x%02x",
-                 node.nick, rfc_ok ? 1 : 0, kg_ok ? 1 : 0, hm_ok ? 1 : 0,
-                 expected_auth[0], expected_auth[1], auth[0], auth[1],
-                 node.ntor_key[0], node.ntor_key[1], node.id[0], node.id[1]);
-        g_tor.api->log("WARN", "tor", msg);
+        g_tor.api->log("WARN", "tor", "ntor: auth mismatch");
         return false;
     }
 

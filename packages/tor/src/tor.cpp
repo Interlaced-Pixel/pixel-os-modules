@@ -63,7 +63,6 @@ struct DirAuthority {
 };
 
 static const DirAuthority kDirAuths[] = {
-    {"moria1",    {128, 31, 0, 34},   9231},
     {"tor26",     {217, 196, 147, 77}, 80},
     {"dizum",     {45, 66, 35, 11},    80},
     {"faravahar", {216, 218, 219, 41}, 80},

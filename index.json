@@ -1,6 +1,6 @@
 {
   "schemaVersion": 3,
-  "generatedAt": "2026-12-12T12:02:22.802324+00:00",
+  "generatedAt": "2026-12-14T00:54:59.307Z",
   "abi": 3,
   "arch": "aarch64",
   "packages": [
@@ -14,6 +14,9 @@
       "src_bytes": 2989,
       "default_config": "profile=strict\nlog_audit=true",
       "sha256": "59c57748c4496d3dead4203cfdd2040041710288840590b6219929a30e4be691",
+      "prebuilt": "prebuilt/audit_lite.pxelf3",
+      "prebuilt_bytes": 11171,
+      "prebuilt_sha256": "2b8e6d7890003354412f71db9ad0293df2517097415b3816bb5c10d7617ff4d7",
       "portable_dir": "/opt/modules/audit_lite"
     },
     {
@@ -26,6 +29,9 @@
       "src_bytes": 3308,
       "default_config": "interval=300\nwarn_temp_c=75",
       "sha256": "937d3ede4d23dfacda2d49a5c5059ab3a6c4926ecb9e4b3d1658417c8d513033",
+      "prebuilt": "prebuilt/healthcheck.pxelf3",
+      "prebuilt_bytes": 10647,
+      "prebuilt_sha256": "0a694278898d0793a7149efc560e657ed64d68d64e84cfc3e91c77aa495a3ffa",
       "portable_dir": "/opt/modules/healthcheck"
     },
     {
@@ -38,6 +44,9 @@
       "src_bytes": 2254,
       "default_config": "banner=Welcome to Pixel OS\nshow_uptime=true",
       "sha256": "60ccd597d61ad115ecc85765d4ed338f09be8c4f9f024856879bb4b95c7415ff",
+      "prebuilt": "prebuilt/motd.pxelf3",
+      "prebuilt_bytes": 8539,
+      "prebuilt_sha256": "785dfd737bfea07f3c17a3948c08dc6ac51e25cefb89f7f3fa2cb5e35742d6e4",
       "portable_dir": "/opt/modules/motd"
     },
     {
@@ -50,7 +59,28 @@
       "src_bytes": 2861,
       "default_config": "interval=60\nalert_on_down=true",
       "sha256": "d6dd8c1041cd1750e88915ee1077b783004bbbb03997bae8e30c30300292d027",
+      "prebuilt": "prebuilt/netmon.pxelf3",
+      "prebuilt_bytes": 9980,
+      "prebuilt_sha256": "b87d3ef2d241ed41964d896a61481a98fc5aeb8df5520c005cd022529d505d8e",
       "portable_dir": "/opt/modules/netmon"
+    },
+    {
+      "id": "snes",
+      "version": "0.1.24",
+      "category": "games",
+      "description": "SNES emulator for Pixel OS with browser video, audio, controller and save-state support",
+      "depends": [],
+      "src": "src/module.cpp",
+      "src_bytes": 32073,
+      "default_config": "rom_dir=/opt/roms/snes\nframe_limit=60",
+      "sha256": "d01317fbb2043a40a04130a632fe5206f0c74837c2cbef0f2a13cf5a2c13318d",
+      "prebuilt": "prebuilt/snes.pxelf3",
+      "prebuilt_bytes": 1683571,
+      "prebuilt_sha256": "da8f10f9169b9abf2653275f6da6e88d82859fa289dad9e25335b08c8f69e868",
+      "portable_dir": "/opt/modules/snes",
+      "pxusr": "prebuilt/snes.pxusr",
+      "pxusr_bytes": 593576,
+      "pxusr_sha256": "786ea1d93b99e0e8e8956f9ff4a4bdb78ee7658407b1fd1784f82df8972051ad"
     },
     {
       "id": "tor",
@@ -62,6 +92,9 @@
       "src_bytes": 105340,
       "default_config": "mode=direct\nsocks_port=9050\nupstream_host=192.168.1.1\nupstream_port=9050\nauto_start=1",
       "sha256": "8c82dd51752a9709e6179d460dde3a2a54758154f376b722908f8dfb76152b98",
+      "prebuilt": "prebuilt/tor.pxelf3",
+      "prebuilt_bytes": 197812,
+      "prebuilt_sha256": "635317bc8e95902f777ff5304011833e452eec1538b10c802f843873caeaa4e9",
       "portable_dir": "/opt/modules/tor"
     },
     {
@@ -74,6 +107,9 @@
       "src_bytes": 3055,
       "default_config": "period_sec=120\nchannel=syslog",
       "sha256": "2a8c4ec32aa2a2e32b623916aaf4458a1366a8415d1d8b51c670d00d5fc30d45",
+      "prebuilt": "prebuilt/uptime_beacon.pxelf3",
+      "prebuilt_bytes": 12877,
+      "prebuilt_sha256": "64811cdaad4357ccb989d733e3211b07784ae3462db3e02e337b8da8424abb9d",
       "portable_dir": "/opt/modules/uptime_beacon"
     }
   ]

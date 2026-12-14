@@ -1,0 +1,20 @@
+{
+  "id": "snes",
+  "version": "0.1.24",
+  "category": "games",
+  "description": "SNES emulator for Pixel OS with browser video, audio, controller and save-state support",
+  "depends": [],
+  "src": "src/module.cpp",
+  "include_dirs": ["core/src", "core/libretro", "core/libretro/libretro-common/include"],
+  "defines": ["-DUSE_SA1", "-D__LIBRETRO__", "-D__OLD_RASTER_FX__", "-DHAVE_STDINT_H", "-DHAVE_STRINGS_H"],
+  "sources": [
+    "core/src/apu.c", "core/src/apuaux.c", "core/src/c4.c", "core/src/c4emu.c",
+    "core/src/cheats.c", "core/src/cheats2.c", "core/src/clip.c", "core/src/data.c",
+    "core/src/dsp1.c", "core/src/fxemu.c", "core/src/fxinst.c", "core/src/globals.c",
+    "core/src/dma.c", "core/src/memmap.c", "core/src/cpu.c", "core/src/cpuexec.c",
+    "core/src/cpuops.c", "core/src/sa1.c", "core/src/sa1cpu.c", "core/src/sdd1.c",
+    "core/src/sdd1emu.c", "core/src/snapshot.c", "core/src/soundux.c", "core/src/spc700.c",
+    "core/src/srtc.c", "core/src/ppu_.c", "core/src/gfx.c", "core/src/tile.c",
+    "core/libretro/libretro.c", "core/libretro/libretro-common/streams/memory_stream.c"
+  ]
+}

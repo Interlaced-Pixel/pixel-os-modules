@@ -1,0 +1,4 @@
+Upstream: https://github.com/libretro/snes9x2002
+Revision: 6ffbf9ef4f0063e1f1b78a40d10c50fc52f2524c
+Core source license: personal, non-commercial use only; see notices preserved in core source files.
+ROMs are user-provided and are not included.

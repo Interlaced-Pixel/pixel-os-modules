@@ -1,0 +1,3 @@
+Snes9x 2002 is licensed for non-commercial, personal use only. Commercial users must seek permission from the copyright holders. Preserve the original copyright and license notices in the vendored core source files. This notice does not grant rights to distribute copyrighted game ROMs.
+
+The libretro-common memory_stream files retain their separate MIT license notices in their source files.

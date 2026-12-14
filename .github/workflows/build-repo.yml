@@ -5,7 +5,7 @@ on:
     branches: [ main ]
     paths:
       - 'packages/**'
-      - 'scripts/repo_build.py'
+      - 'scripts/repo_build.cjs'
   workflow_dispatch:
 
 permissions:
@@ -18,18 +18,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Checkout Pixel OS SDK headers
+        uses: actions/checkout@v4
         with:
-          python-version: '3.12'
+          repository: Interlaced-Pixel/Pixel-OS
+          path: .pixel-os-sdk
+          sparse-checkout: modules/sdk
 
-      - name: Validate packages and rebuild repo index
-        run: python3 scripts/repo_build.py --check
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-      - name: Commit updated index files
+      - name: Install AArch64 cross-compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build prebuilt PXELF3 bundles and rebuild repo index
+        run: node scripts/repo_build.cjs --build-prebuilt --sdk-dir .pixel-os-sdk/modules/sdk
+
+      - name: Commit updated prebuilt bundles and index files
         run: |
           git config user.name "pixel-repo-bot"
           git config user.email "bot@pixel-os.local"
-          git add index.json index.conf
-          git diff --cached --quiet || git commit -m "chore: rebuild pxpkg repository index"
+          git add prebuilt/*.pxelf3 index.json index.conf
+          if ls prebuilt/*.pxusr >/dev/null 2>&1; then git add prebuilt/*.pxusr; fi
+          git diff --cached --quiet || git commit -m "chore: rebuild prebuilt bundles and index"
           git push

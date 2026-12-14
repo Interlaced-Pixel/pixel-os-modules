@@ -53,7 +53,7 @@ function buildPxelf3(meta, pkgDir, srcPath, cfgText) {
         ...includeDirs.flatMap((d) => ["-I", d]),
         ...(meta.defines || []),
         "-ffreestanding", "-nostdlib", "-O2", "-Wall", "-Wextra",
-        "-fvisibility=hidden", "-mcmodel=large", "-fcommon",
+        "-fvisibility=hidden", "-fno-pic", "-fno-pie", "-mcmodel=large", "-fcommon",
         ...(isCpp ? ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"] : ["-std=gnu11"]),
       ];
       execFileSync(compiler, flags, { stdio: "inherit" });

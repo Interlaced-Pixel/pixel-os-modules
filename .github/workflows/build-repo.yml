@@ -18,13 +18,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Checkout Pixel OS SDK headers
-        uses: actions/checkout@v4
-        with:
-          repository: Interlaced-Pixel/Pixel-OS
-          path: .pixel-os-sdk
-          sparse-checkout: modules/sdk
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -34,7 +27,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
       - name: Build prebuilt PXELF3 bundles and rebuild repo index
-        run: node scripts/repo_build.cjs --build-prebuilt --sdk-dir .pixel-os-sdk/modules/sdk
+        run: node scripts/repo_build.cjs --build-prebuilt --sdk-dir modules/sdk
 
       - name: Commit updated prebuilt bundles and index files
         run: |

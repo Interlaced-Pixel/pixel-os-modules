@@ -1,0 +1,12 @@
+#ifndef PIXEL_SDK_NEW
+#define PIXEL_SDK_NEW
+#include <stddef.h>
+#include <stdlib.h>
+inline void *operator new(size_t sz) noexcept { return malloc(sz ? sz : 1); }
+inline void *operator new[](size_t sz) noexcept { return malloc(sz ? sz : 1); }
+inline void operator delete(void *p) noexcept { free(p); }
+inline void operator delete[](void *p) noexcept { free(p); }
+inline void operator delete(void *p, size_t) noexcept { free(p); }
+inline void operator delete[](void *p, size_t) noexcept { free(p); }
+inline void *operator new(size_t, void *p) noexcept { return p; }
+#endif

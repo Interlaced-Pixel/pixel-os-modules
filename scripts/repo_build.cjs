@@ -14,7 +14,7 @@ const args = process.argv.slice(2);
 let buildPrebuilt = false;
 let only = null;
 let cross = process.env.CROSS || null;
-let sdkDir = path.join(ROOT, "..", "modules", "sdk");
+let sdkDir = path.join(ROOT, "modules", "sdk");
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--build-prebuilt") buildPrebuilt = true;

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 3,
-  "generatedAt": "2026-12-14T00:54:59.307Z",
+  "generatedAt": "2026-12-14T00:59:58.469Z",
   "abi": 3,
   "arch": "aarch64",
   "packages": [
@@ -75,8 +75,8 @@
       "default_config": "rom_dir=/opt/roms/snes\nframe_limit=60",
       "sha256": "d01317fbb2043a40a04130a632fe5206f0c74837c2cbef0f2a13cf5a2c13318d",
       "prebuilt": "prebuilt/snes.pxelf3",
-      "prebuilt_bytes": 1683571,
-      "prebuilt_sha256": "da8f10f9169b9abf2653275f6da6e88d82859fa289dad9e25335b08c8f69e868",
+      "prebuilt_bytes": 1683499,
+      "prebuilt_sha256": "aeecdd1cb6c849a7d65b109c0320a104bf2cfc974603dd98b8e198cb81f5d2c4",
       "portable_dir": "/opt/modules/snes",
       "pxusr": "prebuilt/snes.pxusr",
       "pxusr_bytes": 593576,

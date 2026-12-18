@@ -14,7 +14,7 @@ const args = process.argv.slice(2);
 let buildPrebuilt = false;
 let only = null;
 let cross = process.env.CROSS || null;
-let sdkDir = path.join(ROOT, "modules", "sdk");
+let sdkDir = path.join(ROOT, "..", "modules", "sdk");
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--build-prebuilt") buildPrebuilt = true;
@@ -34,48 +34,51 @@ function findCross() {
   throw new Error("No AArch64 cross-compiler found");
 }
 
-function buildPxelf3(meta, pkgDir, srcPath, cfgText) {
+function buildPxusr(meta, pkgDir) {
+  const spec = meta.user;
+  if (!spec || !spec.src || !Number.isInteger(spec.capabilities) ||
+      !Number.isInteger(spec.max_pages) || !Number.isInteger(spec.stack_pages)) {
+    throw new Error(`${meta.id} has an invalid isolated user bundle manifest`);
+  }
   const prefix = findCross();
-  const sources = [srcPath];
-  for (const rel of meta.sources || []) sources.push(path.join(pkgDir, rel));
-  const includeDirs = (meta.include_dirs || []).map((r) => path.join(pkgDir, r));
-  const tmp = fs.mkdtempSync("/tmp/pxelf3-");
+  const sources = [path.join(pkgDir, spec.src), ...(spec.sources || meta.sources || []).map((s) => path.join(pkgDir, s))];
+  const includeDirs = [sdkDir, path.join(sdkDir, "include"), ...(spec.include_dirs || meta.include_dirs || []).map((d) => path.join(pkgDir, d))];
+  const tmp = fs.mkdtempSync("/tmp/pxusr-build-");
   try {
-    const objs = [];
+    const objects = [];
+    const crt = path.join(tmp, "user_crt0.o");
+    execFileSync(prefix + "gcc", ["-c", path.join(sdkDir, "user_crt0.S"), "-o", crt,
+      "-ffreestanding", "-fno-pie", "-mcpu=cortex-a53"], { stdio: "inherit" });
+    objects.push(crt);
     for (let i = 0; i < sources.length; i++) {
-      const s = sources[i];
-      const isCpp = /\.(cpp|cc|cxx)$/i.test(s);
-      const compiler = prefix + (isCpp ? "g++" : "gcc");
+      const source = sources[i];
+      if (!fs.existsSync(source)) throw new Error(`${meta.id} missing EL0 source ${source}`);
+      const cpp = /\.(cpp|cc|cxx)$/i.test(source);
+      const compiler = prefix + (cpp ? "g++" : "gcc");
       const obj = path.join(tmp, `${String(i).padStart(3, "0")}.o`);
-      const flags = [
-        "-c", s, "-o", obj,
-        "-I", sdkDir, "-I", path.join(sdkDir, "include"),
-        ...includeDirs.flatMap((d) => ["-I", d]),
-        ...(meta.defines || []),
-        "-ffreestanding", "-nostdlib", "-O2", "-Wall", "-Wextra",
-        "-fvisibility=hidden", "-fno-pic", "-fno-pie", "-mno-outline-atomics", "-mcmodel=large", "-fcommon",
-        ...(isCpp ? ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"] : ["-std=gnu11"]),
+      const flags = ["-c", source, "-o", obj, ...includeDirs.flatMap((d) => ["-I", d]),
+        ...(spec.defines || meta.defines || []), "-ffreestanding", "-fno-builtin", "-nostdlib", "-O2", "-Wall", "-Wextra",
+        "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections", "-mcpu=cortex-a53",
+        ...(cpp ? ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"] : ["-std=gnu11"]),
       ];
       execFileSync(compiler, flags, { stdio: "inherit" });
-      objs.push(obj);
+      objects.push(obj);
     }
-    const elfPath = path.join(tmp, "mod.elf");
-    execFileSync(prefix + "ld", ["-r", "-o", elfPath, ...objs], { stdio: "inherit" });
-    const elfBytes = fs.readFileSync(elfPath);
-    const parts = [
-      Buffer.from(meta.version, "utf8"),
-      Buffer.from(meta.category || "system", "utf8"),
-      Buffer.from(meta.description || "", "utf8"),
-      Buffer.from((meta.depends || []).join(","), "utf8"),
-      Buffer.from(path.basename(srcPath), "utf8"),
-      fs.readFileSync(srcPath),
-      Buffer.from(cfgText ? cfgText + "\n" : "", "utf8"),
-    ];
-    const hdr = Buffer.alloc(40);
-    Buffer.from("PXELF3\0\0", "ascii").copy(hdr, 0);
-    for (let i = 0; i < parts.length; i++) hdr.writeUInt32LE(parts[i].length, 8 + i * 4);
-    hdr.writeUInt32LE(elfBytes.length, 36);
-    return Buffer.concat([hdr, ...parts, elfBytes]);
+    const elfPath = path.join(tmp, "user.elf");
+    execFileSync(prefix + "ld", ["--gc-sections", "-T", path.join(sdkDir, "user_link.ld"), "-o", elfPath, ...objects],
+      { stdio: "inherit" });
+    const elf = fs.readFileSync(elfPath);
+    if (elf.length > 2 * 1024 * 1024 - 48) throw new Error(`${meta.id} EL0 image exceeds PXUSR1 limit`);
+    const header = Buffer.alloc(48);
+    Buffer.from("PXUSR1\0\0", "ascii").copy(header, 0);
+    header.writeUInt32LE(48, 8);
+    header.writeUInt32LE(183, 12);
+    header.writeUInt32LE(1, 16);
+    header.writeUInt32LE(spec.capabilities, 20);
+    header.writeUInt32LE(spec.max_pages, 24);
+    header.writeUInt32LE(spec.stack_pages, 28);
+    header.writeUInt32LE(elf.length, 32);
+    return Buffer.concat([header, elf]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -92,6 +95,7 @@ for (const name of fs.readdirSync(PACKAGES_DIR).sort()) {
   const pid = meta.id;
   if (!ID_RE.test(pid) || pid !== name) throw new Error(`Invalid package id ${pid}`);
   const srcPath = path.join(pkgDir, meta.src || "");
+  if (!meta.user) throw new Error(`${pid} has no isolated PXUSR1 runtime; refusing to publish a native module`);
   if (!meta.src || !fs.existsSync(srcPath)) throw new Error(`${pid} missing src ${meta.src}`);
   const srcBytes = fs.readFileSync(srcPath);
   if (!srcBytes.includes("pixel_module_init") || !srcBytes.includes("pixel_module_describe")) {
@@ -100,14 +104,16 @@ for (const name of fs.readdirSync(PACKAGES_DIR).sort()) {
   const cfgPath = path.join(pkgDir, "config.conf");
   const cfg = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, "utf8").trim() : "";
   const pbPath = path.join(PREBUILT_DIR, `${pid}.pxelf3`);
+  const puPath = path.join(PREBUILT_DIR, `${pid}.pxusr`);
   if (buildPrebuilt && (!only || only === pid)) {
     fs.mkdirSync(PREBUILT_DIR, { recursive: true });
-    fs.writeFileSync(pbPath, buildPxelf3(meta, pkgDir, srcPath, cfg));
+    fs.writeFileSync(puPath, buildPxusr(meta, pkgDir));
+    if (fs.existsSync(pbPath)) fs.unlinkSync(pbPath);
   }
-  const pbBytes = fs.readFileSync(pbPath);
-  if (pbBytes.length <= 40 || !pbBytes.subarray(0, 8).equals(Buffer.from("PXELF3\0\0"))) {
-    throw new Error(`${pid} invalid PXELF3 bundle`);
-  }
+  const safeRuntime = true;
+  const pxusrBytes = fs.readFileSync(puPath);
+  if (pxusrBytes.length < 48 || !pxusrBytes.subarray(0, 8).equals(Buffer.from("PXUSR1\0\0")))
+    throw new Error(`${pid} invalid PXUSR1 bundle`);
   seen.add(pid);
   const entry = {
     id: pid,
@@ -119,17 +125,16 @@ for (const name of fs.readdirSync(PACKAGES_DIR).sort()) {
     src_bytes: srcBytes.length,
     default_config: cfg,
     sha256: crypto.createHash("sha256").update(srcBytes).digest("hex"),
-    prebuilt: `prebuilt/${pid}.pxelf3`,
-    prebuilt_bytes: pbBytes.length,
-    prebuilt_sha256: crypto.createHash("sha256").update(pbBytes).digest("hex"),
+    runtime: safeRuntime ? "pxusr1" : "disabled-native",
     portable_dir: `/opt/modules/${pid}`,
   };
-  const pxusrPath = path.join(PREBUILT_DIR, `${pid}.pxusr`);
-  if (fs.existsSync(pxusrPath)) {
-    const pxusrBytes = fs.readFileSync(pxusrPath);
+  if (safeRuntime) {
     entry.pxusr = `prebuilt/${pid}.pxusr`;
     entry.pxusr_bytes = pxusrBytes.length;
     entry.pxusr_sha256 = crypto.createHash("sha256").update(pxusrBytes).digest("hex");
+    entry.user_capabilities = meta.user.capabilities;
+    entry.user_max_pages = meta.user.max_pages;
+    entry.user_stack_pages = meta.user.stack_pages;
   }
   packages.push(entry);
 }
@@ -149,7 +154,30 @@ const confLines = ["# Pixel OS pxpkg repository index v3 (auto-generated)"];
 for (const p of packages) {
   const deps = p.depends.length ? p.depends.join(",") : "-";
   const cfgInline = p.default_config.replace(/\n/g, ";");
-  confLines.push(`pkg|${p.id}|${p.version}|${p.category}|0|${deps}|${p.description}|${p.src}|${cfgInline}|${p.prebuilt_sha256}`);
+  confLines.push(`pkg|${p.id}|${p.version}|${p.category}|0|${deps}|${p.description}|${p.src}|${cfgInline}|${p.prebuilt_sha256 || "-"}|${p.pxusr_sha256 || "-"}|${p.runtime || "disabled-native"}|${p.user_capabilities || 0}`);
 }
 fs.writeFileSync(path.join(ROOT, "index.conf"), confLines.join("\n") + "\n");
+
+function cstr(s) { return JSON.stringify(String(s || "")); }
+const header = [
+  "/* Auto-generated isolated PXUSR1 bundles and catalog. */",
+  "#pragma once",
+  "#include <stdint.h>",
+];
+for (const p of packages) {
+  const bytes = fs.readFileSync(path.join(ROOT, p.pxusr));
+  const vals = [];
+  for (let i = 0; i < bytes.length; i++) vals.push(`0x${bytes[i].toString(16).padStart(2, "0")}`);
+  header.push(`static const uint8_t kBuiltinPxusr_${p.id}[] = {${vals.join(",")}};`);
+}
+header.push("struct BuiltinPxusr { const char *id; const uint8_t *data; unsigned len; };");
+header.push("static const BuiltinPxusr kBuiltinPxusr[] = {");
+for (const p of packages) header.push(`    {${cstr(p.id)}, kBuiltinPxusr_${p.id}, sizeof(kBuiltinPxusr_${p.id})},`);
+header.push("};");
+header.push("struct BuiltinCatalogPkg { const char *id; const char *version; const char *category; const char *description; const char *depends; const char *src_name; const char *pxusr_sha256; unsigned user_capabilities; };");
+header.push("static const BuiltinCatalogPkg kBuiltinCatalog[] = {");
+for (const p of packages) header.push(`    {${cstr(p.id)}, ${cstr(p.version)}, ${cstr(p.category)}, ${cstr(p.description)}, ${cstr(p.depends.join(","))}, ${cstr(path.basename(p.src))}, ${cstr(p.pxusr_sha256)}, ${p.user_capabilities}u},`);
+header.push("};", "");
+const builtinHeader = path.join(ROOT, "..", "backend", "pxpkg_builtin.h");
+if (fs.existsSync(path.dirname(builtinHeader))) fs.writeFileSync(builtinHeader, header.join("\n"));
 console.log(`Built repository index for ${packages.length} C/C++ packages.`);

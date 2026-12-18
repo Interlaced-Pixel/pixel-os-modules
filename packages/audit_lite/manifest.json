@@ -1,8 +1,9 @@
 {
   "id": "audit_lite",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "category": "security",
   "description": "Lightweight VFS, SSH key & module security auditor",
   "depends": [],
-  "src": "src/audit.cpp"
+  "src": "src/audit.cpp",
+  "user": {"src":"user/audit_user.c","capabilities":2112,"max_pages":8,"stack_pages":1}
 }

@@ -1,0 +1,16 @@
+{
+  "id": "swarm",
+  "version": "0.1.1",
+  "category": "network",
+  "description": "Isolated BitTorrent client and transfer dashboard",
+  "depends": [],
+  "src": "src/swarm.cpp",
+  "user": {
+    "src": "src/swarm.cpp",
+    "sources": ["../../../modules/sdk/user_libc.cpp", "../../../swarm/metainfo.cpp", "../../../swarm/peer_wire.cpp", "../../../swarm/piece_verify.cpp", "../../../swarm/resume.cpp", "../../../swarm/resume_paths.cpp", "../../../swarm/scheduler.cpp", "../../../swarm/selection.cpp", "../../../swarm/tracker.cpp"],
+    "include_dirs": ["../../../swarm"],
+    "capabilities": 45168,
+    "max_pages": 512,
+    "stack_pages": 2
+  }
+}

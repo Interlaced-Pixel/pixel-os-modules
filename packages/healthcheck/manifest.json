@@ -1,8 +1,9 @@
 {
   "id": "healthcheck",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "category": "system",
   "description": "CPU temperature, heap & system health monitor",
   "depends": [],
-  "src": "src/healthcheck.cpp"
+  "src": "src/healthcheck.cpp",
+  "user": {"src":"user/healthcheck_user.c","capabilities":74,"max_pages":8,"stack_pages":1}
 }

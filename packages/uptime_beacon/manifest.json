@@ -1,8 +1,9 @@
 {
   "id": "uptime_beacon",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "category": "telemetry",
   "description": "Periodic uptime heartbeat beacon writing /tmp/beacon.state",
   "depends": [],
-  "src": "src/beacon.c"
+  "src": "src/beacon.c",
+  "user": {"src":"user/beacon_user.c","capabilities":106,"max_pages":8,"stack_pages":1}
 }

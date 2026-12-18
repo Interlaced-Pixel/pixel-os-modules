@@ -1,8 +1,20 @@
 {
   "id": "tor",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "category": "network",
-  "description": "Standalone Tor OR v3/v4 3-hop ntor client & SOCKS5 proxy module",
+  "description": "Tor client, SOCKS5 proxy, and IKEv2 isolated in EL0",
   "depends": [],
-  "src": "src/tor.cpp"
+  "src": "src/tor.cpp",
+  "user": {
+    "src": "user/tor_user.cpp",
+    "sources": ["src/tor.cpp"],
+    "defines": [
+      "-Dpixel_module_init=tor_legacy_init",
+      "-Dpixel_module_deinit=tor_legacy_deinit",
+      "-Dpixel_module_describe=tor_legacy_describe"
+    ],
+    "capabilities": 28784,
+    "max_pages": 96,
+    "stack_pages": 2
+  }
 }

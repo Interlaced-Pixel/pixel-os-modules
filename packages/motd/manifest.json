@@ -1,8 +1,9 @@
 {
   "id": "motd",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "category": "system",
   "description": "Dynamic Message-of-the-Day banner module",
   "depends": [],
-  "src": "src/motd.c"
+  "src": "src/motd.c",
+  "user": {"src":"user/motd_user.c","capabilities":121,"max_pages":8,"stack_pages":1}
 }

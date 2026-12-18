@@ -1,25 +1,23 @@
-# Pixel OS Portable Modules Repository
+# Pixel OS isolated module repository
 
-Private GitHub repository template for `pxpkg` (the Pixel OS Linux-style package manager).
+Every package release is built as a `PXUSR1` AArch64 bundle and runs at EL0 in a supervised process. The repository builder rejects manifests without an isolated runtime and removes stale `.pxelf3` artifacts. The firmware package manager verifies the bundle hash, ABI, limits, and exact capability mask before staging and starting it.
 
-## Directory Layout
+## Package layout
 
-Each portable module lives in its own self-contained folder under `packages/<id>/`:
+Each package has its legacy source under `src/`, an EL0 entry point under `user/`, and a `manifest.json` declaring the EL0 source, requested capabilities, maximum pages, and stack pages. `config.conf` retains package defaults. The EL0 SDK is in `modules/sdk` in Pixel OS.
 
-- `manifest.json` — package metadata (`id`, `version`, `category`, `description`, `depends`, `grants`)
-- `module.pxsrc` — ABI 2 template source (max 127 bytes, SHA-256 verified on install)
-- `config.conf` — default `key=value` settings installed into `/opt/modules/<id>/config.conf` (preserved across upgrades)
+Build the package bundles and repository indexes from the Pixel OS source checkout:
 
-## Automated Indexing (GitHub Actions)
+```sh
+CROSS=aarch64-elf- node pixelos-modules/scripts/repo_build.cjs --build-prebuilt
+```
 
-Whenever you push changes to `packages/` on `main`, `.github/workflows/build-repo.yml` runs `scripts/repo_build.py --check` to validate every manifest, compute SHA-256 digests, and regenerate:
+Build releases in the Pixel OS checkout, where the shared SDK and Swarm sources are available. Publish the resulting `prebuilt/<id>.pxusr`, `index.json`, and `index.conf` together with the matching package manifests. The Pixel OS build also regenerates `backend/pxpkg_builtin.h` for built-in installs. A rebuild does not bump package versions; increment each changed package's `manifest.json` version so devices can detect an update.
 
-- `index.json` — consumed by the Pixel OS Web Panel (`#packages`) and interactive TUI (`tools/pxpkg_tui.py`)
-- `index.conf` — pipe-delimited index consumed by the LAN HTTP mirror bridge (`tools/pxpkg_mirror.py`) and bare-metal `pxpkg update`
+The root workflow verifies manifest versions, catalog hashes, and published `PXUSR1` bundle headers after a push to this repository.
 
-## Adding a New Module
+## Runtime status
 
-1. Create `packages/<id>/manifest.json`, `packages/<id>/module.pxsrc`, and `packages/<id>/config.conf`.
-2. Run `python3 scripts/repo_build.py --check` locally to verify schema, capability grants, and dependency references.
-3. Commit and push to your private GitHub repository.
-4. Sync from the Pixel OS Web Panel (**Packages → Sync GitHub Repo**), the interactive TUI (`tools/pxpkg_tui.py`), or `pxpkg update` over the LAN mirror.
+`audit_lite`, `healthcheck`, `motd`, `netmon`, `snes`, and `uptime_beacon` have EL0 bundles. `tor` is safely contained at EL0 but currently returns HTTP 503: its legacy implementation still depends on socket, TLS, crypto-context, and worker APIs that are not available to user processes. Its current bundle performs no network operations.
+
+Native PXELF3 packages are not accepted by the package manager or module loader. Reintroducing an EL1 module path is prohibited.

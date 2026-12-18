@@ -1,8 +1,9 @@
 {
   "id": "netmon",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "category": "network",
   "description": "Live network interface, link & DNS monitor",
   "depends": [],
-  "src": "src/netmon.cpp"
+  "src": "src/netmon.cpp",
+  "user": {"src":"user/netmon_user.c","capabilities":1088,"max_pages":8,"stack_pages":1}
 }

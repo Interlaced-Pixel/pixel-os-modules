@@ -15,7 +15,7 @@ constexpr unsigned CellLen = 514;       // v4 4-byte circID + 1-byte cmd + 509-b
 constexpr unsigned RelayPayloadMax = 498;
 constexpr unsigned MaxHops = 3;
 constexpr unsigned MaxRelayCandidates = 32;
-constexpr unsigned MaxStreams = 8;
+constexpr unsigned MaxStreams = 32;
 
 enum TorMode { MODE_DIRECT = 0, MODE_SOCKS5 = 1 };
 enum RouteProfile { PROFILE_BALANCED = 0, PROFILE_SPEED = 1, PROFILE_ANON = 2 };
@@ -108,6 +108,8 @@ struct StreamSlot {
     uint16_t srv_port;
     uint32_t cli_seq;
     uint32_t srv_seq;
+    uint32_t syn_ack_seq;
+    uint64_t last_active_ms;
 };
 
 struct TorState {
@@ -829,9 +831,21 @@ static bool select_three_hops(RelayNode out_hops[3]) {
     g_tor.api->mutex_unlock(g_tor.mtx);
 
     if (g_tor.route_profile != PROFILE_ANON) {
-        sort_relays_by_bw(guards, cs.n_guards);
-        sort_relays_by_bw(mids, cs.n_mids);
-        sort_relays_by_bw(exits, cs.n_exits);
+        if (g_tor.api->work_wait) {
+            struct SortJob { RelayNode *g, *m, *e; unsigned ng, nm, ne; };
+            SortJob sj{guards, mids, exits, cs.n_guards, cs.n_mids, cs.n_exits};
+            auto sort_fn = [](void *p) {
+                auto *j = static_cast<SortJob *>(p);
+                sort_relays_by_bw(j->g, j->ng);
+                sort_relays_by_bw(j->m, j->nm);
+                sort_relays_by_bw(j->e, j->ne);
+            };
+            g_tor.api->work_wait(sort_fn, &sj, 2);
+        } else {
+            sort_relays_by_bw(guards, cs.n_guards);
+            sort_relays_by_bw(mids, cs.n_mids);
+            sort_relays_by_bw(exits, cs.n_exits);
+        }
     }
 
     // Filter exits by requested country (if set and not "any")
@@ -1065,7 +1079,7 @@ static bool send_relay_cell(uint8_t relay_cmd, uint16_t stream_id, const uint8_t
     return send_cell(g_tor.circ_id, early ? CMD_RELAY_EARLY : CMD_RELAY, payload, 509);
 }
 
-static bool decrypt_relay_cell(uint8_t payload[509], uint8_t *out_rcmd, uint16_t *out_sid, uint16_t *out_len) {
+static bool decrypt_relay_cell(uint8_t payload[509], uint8_t *out_rcmd, uint16_t *out_sid, uint16_t *out_len, uint8_t out_digest[20] = nullptr) {
     for (unsigned i = 0; i < g_tor.hop_count; ++i) {
         if (!g_tor.api->aes_ctr_crypt(g_tor.hops[i].kb_aes, payload, payload, 509)) return false;
         if (rd16(payload + 1) == 0) {
@@ -1079,6 +1093,7 @@ static bool decrypt_relay_cell(uint8_t payload[509], uint8_t *out_rcmd, uint16_t
                 *out_rcmd = payload[0];
                 *out_sid = rd16(payload + 3);
                 *out_len = rd16(payload + 9);
+                if (out_digest) memcpy(out_digest, dig, 20);
                 return *out_len <= RelayPayloadMax;
             }
             memcpy(payload + 5, saved_dig, 4);
@@ -1380,10 +1395,13 @@ static void vpn_send_tcp_seg(int sess_idx, const uint8_t src_ip[4], const uint8_
                              uint16_t src_port, uint16_t dst_port,
                              uint32_t seq, uint32_t ack, uint8_t flags,
                              const uint8_t *data, unsigned dlen) {
-    if (sess_idx < 0 || (unsigned)sess_idx >= MaxIkeSessions || 40 + dlen > 1400) return;
+    const bool add_mss = ((flags & 0x02u) != 0) && dlen == 0;
+    const unsigned tcp_hdr_len = add_mss ? 24u : 20u;
+    const unsigned total_len = 20u + tcp_hdr_len + dlen;
+    if (sess_idx < 0 || (unsigned)sess_idx >= MaxIkeSessions || total_len > 1400u) return;
     uint8_t pkt[1420]{};
     pkt[0] = 0x45; pkt[1] = 0;
-    wr16(pkt + 2, (uint16_t)(40 + dlen));
+    wr16(pkt + 2, (uint16_t)total_len);
     wr16(pkt + 4, ++g_ike_sessions[sess_idx].ip_id);
     wr16(pkt + 6, 0x4000);
     pkt[8] = 64; pkt[9] = 6;
@@ -1396,12 +1414,17 @@ static void vpn_send_tcp_seg(int sess_idx, const uint8_t src_ip[4], const uint8_
     wr16(tcp + 2, dst_port);
     wr32(tcp + 4, seq);
     wr32(tcp + 8, ack);
-    tcp[12] = 0x50;
+    tcp[12] = add_mss ? 0x60 : 0x50;
     tcp[13] = flags;
     wr16(tcp + 14, 32768);
-    if (data && dlen) memcpy(tcp + 20, data, dlen);
-    wr16(tcp + 16, tcp_udp_cksum(src_ip, dst_ip, 6, tcp, 20 + dlen));
-    vpn_send_ip_packet(sess_idx, pkt, 40 + dlen);
+    if (add_mss) {
+        // MSS = 1280 bytes so client IP+TCP+ESP stays comfortably within 1420-byte tunnel MTU
+        tcp[20] = 2; tcp[21] = 4; wr16(tcp + 22, 1280);
+    } else if (data && dlen) {
+        memcpy(tcp + 20, data, dlen);
+    }
+    wr16(tcp + 16, tcp_udp_cksum(src_ip, dst_ip, 6, tcp, tcp_hdr_len + dlen));
+    vpn_send_ip_packet(sess_idx, pkt, total_len);
 }
 
 static void ike_load_or_create_psk() {
@@ -1434,9 +1457,10 @@ struct DnsSlot {
     uint16_t dport;
     uint8_t dns_q[160];
     unsigned qend;
+    uint64_t created_ms;
 };
 
-constexpr unsigned MaxDnsSlots = 16;
+constexpr unsigned MaxDnsSlots = 32;
 static DnsSlot g_dns_slots[MaxDnsSlots];
 
 static void vpn_send_dns_reply(int sess_idx, const uint8_t cli_ip[4], const uint8_t srv_ip[4],
@@ -1522,13 +1546,20 @@ static void vpn_handle_dns(int sess_idx, const uint8_t *ip_pkt, unsigned ip_len)
             return;
         }
     }
+    uint64_t now_ms = g_tor.api->uptime_ms();
     int slot = -1;
+    int oldest = 0;
     for (unsigned i = 0; i < MaxDnsSlots; ++i) {
+        if (g_dns_slots[i].active && now_ms - g_dns_slots[i].created_ms > 10000u) {
+            g_dns_slots[i].active = false;
+        }
         if (!g_dns_slots[i].active) { slot = (int)i; break; }
+        if (g_dns_slots[i].created_ms < g_dns_slots[oldest].created_ms) oldest = (int)i;
     }
-    if (slot < 0) slot = 0;
+    if (slot < 0) slot = oldest;
     DnsSlot &ds = g_dns_slots[slot];
     ds.active = true;
+    ds.created_ms = now_ms;
     ds.sess_idx = sess_idx;
     memcpy(ds.cli_ip, ip_pkt + 12, 4);
     memcpy(ds.srv_ip, ip_pkt + 16, 4);
@@ -1561,6 +1592,7 @@ static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
     uint8_t flags = tcp[13];
     const uint8_t *payload = tcp + doff;
     unsigned plen = tot - ihl - doff;
+    const uint64_t now_ms = g_tor.api->uptime_ms();
 
     g_tor.api->mutex_lock(g_tor.mtx);
     int sidx = -1;
@@ -1572,9 +1604,35 @@ static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
         }
     }
     if (flags & 0x02) { // SYN
+        if (sidx >= 0) {
+            StreamSlot &s = g_tor.streams[sidx];
+            s.wg_peer_idx = sess_idx;
+            s.last_active_ms = now_ms;
+            if (s.connected && s.srv_seq == s.syn_ack_seq + 1u) {
+                vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                                 s.syn_ack_seq, s.cli_seq, 0x12, nullptr, 0);
+            }
+            g_tor.api->mutex_unlock(g_tor.mtx);
+            return;
+        }
+        for (unsigned i = 0; i < MaxStreams; ++i) {
+            if (!g_tor.streams[i].active) { sidx = (int)i; break; }
+        }
         if (sidx < 0) {
+            int evict = -1;
             for (unsigned i = 0; i < MaxStreams; ++i) {
-                if (!g_tor.streams[i].active) { sidx = (int)i; break; }
+                StreamSlot &cand = g_tor.streams[i];
+                if (!cand.active || !cand.is_wg) continue;
+                uint64_t age = now_ms - cand.last_active_ms;
+                if ((!cand.connected && age > 5000u) || age > 30000u) {
+                    if (evict < 0 || cand.last_active_ms < g_tor.streams[evict].last_active_ms) evict = (int)i;
+                }
+            }
+            if (evict >= 0) {
+                uint8_t reason = 6;
+                send_relay_cell(RELAY_END, g_tor.streams[evict].stream_id, &reason, 1);
+                g_tor.streams[evict].active = false;
+                sidx = evict;
             }
         }
         if (sidx >= 0) {
@@ -1589,6 +1647,8 @@ static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
             s.cli_port = sport; s.srv_port = dport;
             s.cli_seq = seq + 1u;
             s.srv_seq = rand_u32();
+            s.syn_ack_seq = s.srv_seq;
+            s.last_active_ms = now_ms;
             s.recv_window = 500; s.send_window = 500;
             snprintf(s.target, sizeof(s.target), "%u.%u.%u.%u:%u",
                      s.srv_ip[0], s.srv_ip[1], s.srv_ip[2], s.srv_ip[3], (unsigned)dport);
@@ -1599,6 +1659,8 @@ static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
     }
     if (sidx < 0) { g_tor.api->mutex_unlock(g_tor.mtx); return; }
     StreamSlot &s = g_tor.streams[sidx];
+    s.wg_peer_idx = sess_idx;
+    s.last_active_ms = now_ms;
     if (flags & 0x04) { // RST
         uint8_t reason = 6;
         send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
@@ -1607,21 +1669,39 @@ static void vpn_handle_ip(int sess_idx, const uint8_t *pkt, unsigned len) {
         return;
     }
     if (plen > 0 && s.connected) {
-        for (unsigned off = 0; off < plen; off += RelayPayloadMax) {
-            unsigned chunk = (plen - off) > RelayPayloadMax ? RelayPayloadMax : (plen - off);
-            send_relay_cell(RELAY_DATA, s.stream_id, payload + off, chunk);
+        int32_t diff = (int32_t)(seq - s.cli_seq);
+        if (diff == 0) {
+            for (unsigned off = 0; off < plen; off += RelayPayloadMax) {
+                unsigned chunk = (plen - off) > RelayPayloadMax ? RelayPayloadMax : (plen - off);
+                send_relay_cell(RELAY_DATA, s.stream_id, payload + off, chunk);
+            }
+            s.cli_seq += plen;
+        } else if (diff < 0) {
+            uint32_t overlap = (uint32_t)(-diff);
+            if (overlap < plen) {
+                unsigned fresh = plen - overlap;
+                for (unsigned off = 0; off < fresh; off += RelayPayloadMax) {
+                    unsigned chunk = (fresh - off) > RelayPayloadMax ? RelayPayloadMax : (fresh - off);
+                    send_relay_cell(RELAY_DATA, s.stream_id, payload + overlap + off, chunk);
+                }
+                s.cli_seq += fresh;
+            }
         }
-        s.cli_seq = seq + plen;
         vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
                          s.srv_seq, s.cli_seq, 0x10, nullptr, 0);
     }
     if (flags & 0x01) { // FIN
-        s.cli_seq = seq + plen + 1u;
-        vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
-                         s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
-        uint8_t reason = 6;
-        send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
-        s.active = false;
+        if ((int32_t)((seq + plen) - s.cli_seq) == 0) {
+            s.cli_seq += 1u;
+            vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                             s.srv_seq++, s.cli_seq, 0x11, nullptr, 0);
+            uint8_t reason = 6;
+            send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
+            s.active = false;
+        } else {
+            vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
+                             s.srv_seq, s.cli_seq, 0x10, nullptr, 0);
+        }
     }
     g_tor.api->mutex_unlock(g_tor.mtx);
 }
@@ -2082,7 +2162,7 @@ static void ike_handle_esp(const uint8_t *buf, unsigned len, const uint8_t peer_
     if (sidx < 0) return;
     IkeSession &sess = g_ike_sessions[sidx];
     unsigned ct_len = len - 16u - 16u;
-    uint8_t pt[1500];
+    uint8_t pt[1600];
     if (ct_len > sizeof(pt) || ct_len < 2) return;
 
     uint8_t nonce[12];
@@ -2155,7 +2235,10 @@ static void pump_or_and_streams() {
     for (int cells = 0; cells < 16 && !g_tor.stopping; ++cells) {
         uint8_t hdr[5]{};
         int hn = g_tor.api->tls_recv(g_tor.or_tls, hdr, g_tor.link_proto >= 4 ? 5 : 3, 1);
-        if (hn <= 0) break;
+        if (hn <= 0) {
+            if (hn == 0 || hn != PIXEL_EAGAIN) g_tor.want_rebuild = true;
+            break;
+        }
         unsigned need = (g_tor.link_proto >= 4 ? 5u : 3u) - (unsigned)hn;
         if (need == 0 || tls_recv_exact(hdr + hn, need, 2000)) {
             uint32_t cid = g_tor.link_proto >= 4 ? rd32(hdr) : rd16(hdr);
@@ -2167,7 +2250,8 @@ static void pump_or_and_streams() {
                     g_tor.want_rebuild = true;
                 } else if (cmd == CMD_RELAY && cid == g_tor.circ_id) {
                     uint8_t rcmd = 0; uint16_t rsid = 0; uint16_t rlen = 0;
-                    if (decrypt_relay_cell(pl, &rcmd, &rsid, &rlen)) {
+                    uint8_t cell_digest[20]{};
+                    if (decrypt_relay_cell(pl, &rcmd, &rsid, &rlen, cell_digest)) {
                         if (rcmd == RELAY_RESOLVED) {
                             g_tor.api->mutex_lock(g_tor.mtx);
                             for (unsigned i = 0; i < MaxDnsSlots; ++i) {
@@ -2206,12 +2290,15 @@ static void pump_or_and_streams() {
                             g_tor.api->mutex_unlock(g_tor.mtx);
                             continue;
                         }
+                        g_tor.api->mutex_lock(g_tor.mtx);
                         for (unsigned i = 0; i < MaxStreams; ++i) {
                             StreamSlot &s = g_tor.streams[i];
                             if (!s.active || s.stream_id != rsid) continue;
+                            s.last_active_ms = g_tor.api->uptime_ms();
                             if (rcmd == RELAY_CONNECTED) {
                                 s.connected = true;
                                 if (s.is_wg) {
+                                    s.syn_ack_seq = s.srv_seq;
                                     vpn_send_tcp_seg(s.wg_peer_idx, s.srv_ip, s.cli_ip, s.srv_port, s.cli_port,
                                                      s.srv_seq++, s.cli_seq, 0x12, nullptr, 0);
                                 } else {
@@ -2232,7 +2319,11 @@ static void pump_or_and_streams() {
                                 }
                                 if (--g_tor.circ_recv_window <= 900) {
                                     g_tor.circ_recv_window += 100;
-                                    send_relay_cell(RELAY_SENDME, 0, nullptr, 0);
+                                    uint8_t sendme[23];
+                                    sendme[0] = 1; // Authenticated SENDME v1 (Tor prop289)
+                                    wr16(sendme + 1, 20);
+                                    memcpy(sendme + 3, cell_digest, 20);
+                                    send_relay_cell(RELAY_SENDME, 0, sendme, sizeof(sendme));
                                 }
                             } else if (rcmd == RELAY_END) {
                                 if (s.is_wg) {
@@ -2244,51 +2335,83 @@ static void pump_or_and_streams() {
                                 s.active = false;
                                 s.client_sock = -1;
                             }
+                            break;
                         }
+                        g_tor.api->mutex_unlock(g_tor.mtx);
                     }
                 }
+            } else {
+                g_tor.want_rebuild = true;
+                break;
             }
+        } else {
+            g_tor.want_rebuild = true;
+            break;
         }
     }
 
-    // 2. Forward data from connected SOCKS5 clients into Tor circuit
+    // 2. Expire stale half-open or idle VPN streams so slots stay available
+    const uint64_t now_ms = g_tor.api->uptime_ms();
+    g_tor.api->mutex_lock(g_tor.mtx);
+    for (unsigned i = 0; i < MaxStreams; ++i) {
+        StreamSlot &s = g_tor.streams[i];
+        if (!s.active || !s.is_wg) continue;
+        uint64_t age = now_ms - s.last_active_ms;
+        if ((!s.connected && age > 15000u) || age > 120000u) {
+            uint8_t reason = 6;
+            send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
+            s.active = false;
+        }
+    }
+    g_tor.api->mutex_unlock(g_tor.mtx);
+
+    // 3. Forward data from connected SOCKS5 clients into Tor circuit
     uint8_t buf[RelayPayloadMax];
     for (unsigned i = 0; i < MaxStreams; ++i) {
         StreamSlot &s = g_tor.streams[i];
         if (!s.active || !s.connected || s.is_wg) continue;
         int n = g_tor.api->tcp_recv(s.client_sock, buf, sizeof(buf), 1);
         if (n > 0) {
-            if (!send_relay_cell(RELAY_DATA, s.stream_id, buf, (unsigned)n)) {
+            g_tor.api->mutex_lock(g_tor.mtx);
+            bool ok = send_relay_cell(RELAY_DATA, s.stream_id, buf, (unsigned)n);
+            g_tor.api->mutex_unlock(g_tor.mtx);
+            if (!ok) {
                 g_tor.want_rebuild = true;
                 break;
             }
         } else if (n == 0 || (n < 0 && n != PIXEL_EAGAIN)) {
             uint8_t reason = 6; // REASON_DONE
+            g_tor.api->mutex_lock(g_tor.mtx);
             send_relay_cell(RELAY_END, s.stream_id, &reason, 1);
             g_tor.api->tcp_close(s.client_sock);
             s.active = false;
             s.client_sock = -1;
+            g_tor.api->mutex_unlock(g_tor.mtx);
         }
     }
 }
 
 static void tor_worker_task(void *) {
     g_tor.worker_alive = true;
+    unsigned retry_delay_ms = 500;
     while (!g_tor.stopping) {
         if (!g_tor.running) {
             if (g_tor.or_tcp >= 0) close_or_conn();
+            retry_delay_ms = 500;
             g_tor.api->msleep(200);
             continue;
         }
 
         if (g_tor.mode == MODE_SOCKS5) {
             set_state("connected", "Upstream SOCKS5 relay mode active", "");
+            retry_delay_ms = 500;
             g_tor.api->msleep(250);
             continue;
         }
 
         if (!g_tor.api->net_is_up()) {
             set_state("waiting", "Waiting for network...", nullptr);
+            retry_delay_ms = 500;
             g_tor.api->msleep(500);
             continue;
         }
@@ -2298,9 +2421,15 @@ static void tor_worker_task(void *) {
              g_tor.api->uptime_sec() - g_tor.circuit_built_sec >= 600u)) {
             g_tor.want_rebuild = false;
             if (!build_circuit()) {
-                for (int w = 0; w < 5 && !g_tor.stopping && g_tor.running; ++w) g_tor.api->msleep(100);
+                set_state("waiting", "Tor circuit failed; retrying with backoff", g_tor.last_error);
+                g_tor.api->msleep(retry_delay_ms);
+                if (retry_delay_ms < 30000u) {
+                    retry_delay_ms *= 2u;
+                    if (retry_delay_ms > 30000u) retry_delay_ms = 30000u;
+                }
                 continue;
             }
+            retry_delay_ms = 500;
         }
 
         pump_or_and_streams();
@@ -2453,6 +2582,125 @@ static int http_tor(void *, const char *method, const char *subpath,
     (void)body_len;
     unsigned cap = *out_len;
     *content_type = "application/json";
+    if (strcmp(subpath, "/ui") == 0) {
+        if (strcmp(method, "POST") == 0) {
+            char msg[160]{};
+            if (strstr(body, "action=start")) svc_ctrl(nullptr, "start", msg, sizeof(msg));
+            else if (strstr(body, "action=stop")) svc_ctrl(nullptr, "stop", msg, sizeof(msg));
+            else if (strstr(body, "action=newnym") || strstr(body, "action=restart")) svc_ctrl(nullptr, "newnym", msg, sizeof(msg));
+            else if (strstr(body, "action=mode")) {
+                g_tor.mode = (g_tor.mode == MODE_SOCKS5) ? MODE_DIRECT : MODE_SOCKS5;
+                save_config();
+                g_tor.want_rebuild = true;
+                snprintf(msg, sizeof(msg), "Switched to %s mode", g_tor.mode == MODE_SOCKS5 ? "SOCKS5" : "Direct 3-hop");
+            } else {
+                bool changed = false;
+                if (const char *mp = strstr(body, "mode=")) {
+                    mp += 5;
+                    if (strncmp(mp, "socks5", 6) == 0) { g_tor.mode = MODE_SOCKS5; changed = true; }
+                    else if (strncmp(mp, "direct", 6) == 0) { g_tor.mode = MODE_DIRECT; changed = true; }
+                }
+                if (const char *pp = strstr(body, "route_profile=")) {
+                    pp += 14;
+                    if (strncmp(pp, "speed", 5) == 0) g_tor.route_profile = PROFILE_SPEED;
+                    else if (strncmp(pp, "anonymous", 9) == 0) g_tor.route_profile = PROFILE_ANON;
+                    else g_tor.route_profile = PROFILE_BALANCED;
+                    changed = true;
+                }
+                if (const char *cp = strstr(body, "exit_country=")) {
+                    cp += 13;
+                    char cc[8]{}; unsigned ci = 0;
+                    while (*cp && *cp != '&' && ci + 1 < sizeof(cc)) cc[ci++] = *cp++;
+                    if (strcmp(cc, "any") == 0) g_tor.exit_country[0] = 0;
+                    else snprintf(g_tor.exit_country, sizeof(g_tor.exit_country), "%s", cc);
+                    changed = true;
+                }
+                if (const char *sp = strstr(body, "socks_port=")) {
+                    unsigned v = (unsigned)atoi(sp + 11);
+                    if (v >= 1024 && v <= 65535) { g_tor.socks_port = (uint16_t)v; changed = true; }
+                }
+                if (const char *ap = strstr(body, "auto_start=")) {
+                    g_tor.auto_start = strncmp(ap + 11, "true", 4) == 0;
+                    changed = true;
+                }
+                if (changed) {
+                    save_config();
+                    g_tor.want_rebuild = true;
+                    snprintf(msg, sizeof(msg), "Tor configuration saved");
+                } else {
+                    snprintf(msg, sizeof(msg), "No changes applied");
+                }
+            }
+            int n = snprintf(out, cap, "{\"apiVersion\":1,\"ok\":true,\"result\":\"%s\"}", msg);
+            *out_len = n > 0 ? (unsigned)n : 0u;
+            return 200;
+        }
+        g_tor.api->mutex_lock(g_tor.mtx);
+        char h0[48]{}, h1[48]{}, h2[48]{};
+        unsigned isess = 0, iact = 0;
+        for (unsigned i = 0; i < MaxIkeSessions; ++i) {
+            if (g_ike_sessions[i].used) { isess++; if (g_ike_sessions[i].esp_valid) iact++; }
+        }
+        if (g_tor.hop_count >= 1) snprintf(h0, sizeof(h0), "%s", g_tor.hops[0].node.nick);
+        if (g_tor.hop_count >= 2) snprintf(h1, sizeof(h1), "%s", g_tor.hops[1].node.nick);
+        if (g_tor.hop_count >= 3) snprintf(h2, sizeof(h2), "%s", g_tor.hops[2].node.nick);
+        const char *prof = g_tor.route_profile == PROFILE_SPEED ? "speed" :
+                           (g_tor.route_profile == PROFILE_ANON ? "anonymous" : "balanced");
+        const char *st_tone = strcmp(g_tor.state_str, "connected") == 0 ? "ok" :
+                              (strcmp(g_tor.state_str, "error") == 0 ? "err" : "warn");
+        int n = snprintf(out, cap,
+            "{\"apiVersion\":1,\"id\":\"tor\",\"title\":\"Tor Network\",\"category\":\"network\","
+            "\"subtitle\":\"3-hop OR ntor client, SOCKS5 proxy & IKEv2 VPN\","
+            "\"tabs\":["
+            "{\"id\":\"overview\",\"label\":\"Overview\","
+            "\"actions\":["
+            "{\"id\":\"%s\",\"label\":\"%s\",\"style\":\"%s\"},"
+            "{\"id\":\"newnym\",\"label\":\"New Circuit\"},"
+            "{\"id\":\"mode\",\"label\":\"Toggle Mode\"},"
+            "{\"id\":\"vpn_profile\",\"label\":\"Download VPN Profile\",\"style\":\"pri\"}"
+            "],\"stats\":["
+            "{\"label\":\"State\",\"value\":\"%s\",\"detail\":\"%s\",\"tone\":\"%s\"},"
+            "{\"label\":\"Mode & SOCKS5\",\"value\":\"%s\",\"detail\":\"SOCKS5 :%u\"},"
+            "{\"label\":\"3-Hop Circuit\",\"value\":\"%s -> %s -> %s\",\"detail\":\"%u ms | Exit %u KB/s\"},"
+            "{\"label\":\"Traffic\",\"value\":\"TX %llu KB\",\"detail\":\"RX %llu KB\"}"
+            "],\"fields\":[]},"
+            "{\"id\":\"routing\",\"label\":\"Circuit & Routing\",\"actions\":[{\"id\":\"newnym\",\"label\":\"Rebuild Circuit\",\"style\":\"pri\"}],"
+            "\"stats\":[{\"label\":\"Profile\",\"value\":\"%s\",\"detail\":\"Exit: %s\"}],"
+            "\"fields\":["
+            "{\"key\":\"route_profile\",\"label\":\"Routing Profile\",\"type\":\"select\",\"value\":\"%s\",\"options\":[\"balanced\",\"speed\",\"anonymous\"]},"
+            "{\"key\":\"exit_country\",\"label\":\"Exit Country (code or any)\",\"type\":\"text\",\"value\":\"%s\"}"
+            "]},"
+            "{\"id\":\"vpn\",\"label\":\"IKEv2 VPN\",\"actions\":[{\"id\":\"vpn_profile\",\"label\":\"Download VPN Profile\",\"style\":\"pri\"}],"
+            "\"stats\":["
+            "{\"label\":\"IKEv2 Ports\",\"value\":\"500 / 4500\",\"detail\":\"NAT-T enabled\",\"tone\":\"ok\"},"
+            "{\"label\":\"Sessions\",\"value\":\"%u active\",\"detail\":\"%u total\"},"
+            "{\"label\":\"Server ID\",\"value\":\"pixelos.tor\",\"detail\":\"Client: pixelos-client\"}"
+            "],\"fields\":[]},"
+            "{\"id\":\"config\",\"label\":\"Config\",\"actions\":[],"
+            "\"stats\":[],"
+            "\"fields\":["
+            "{\"key\":\"mode\",\"label\":\"Transport Mode\",\"type\":\"select\",\"value\":\"%s\",\"options\":[\"direct\",\"socks5\"]},"
+            "{\"key\":\"socks_port\",\"label\":\"SOCKS5 Port\",\"type\":\"text\",\"value\":\"%u\"},"
+            "{\"key\":\"auto_start\",\"label\":\"Auto-start on boot\",\"type\":\"select\",\"value\":\"%s\",\"options\":[\"true\",\"false\"]}"
+            "]}"
+            "]}",
+            g_tor.running ? "stop" : "start", g_tor.running ? "Stop" : "Start", g_tor.running ? "dng" : "pri",
+            g_tor.running ? g_tor.state_str : "stopped", g_tor.detail, st_tone,
+            g_tor.mode == MODE_SOCKS5 ? "socks5" : "direct", (unsigned)g_tor.socks_port,
+            h0[0] ? h0 : "-", h1[0] ? h1 : "-", h2[0] ? h2 : "-", g_tor.circuit_ms, g_tor.exit_bw_kbps,
+            (unsigned long long)((g_tor.bytes_tx + g_tor.vpn_tx_bytes) / 1024u),
+            (unsigned long long)((g_tor.bytes_rx + g_tor.vpn_rx_bytes) / 1024u),
+            prof, g_tor.exit_country[0] ? g_tor.exit_country : "any",
+            prof, g_tor.exit_country[0] ? g_tor.exit_country : "any",
+            iact, isess,
+            g_tor.mode == MODE_SOCKS5 ? "socks5" : "direct",
+            (unsigned)g_tor.socks_port,
+            g_tor.auto_start ? "true" : "false");
+        g_tor.api->mutex_unlock(g_tor.mtx);
+        *out_len = n > 0 ? (unsigned)n : 0u;
+        return 200;
+    }
+
     if (strcmp(subpath, "/ikev2_profile") == 0) {
         int n = snprintf(out, cap,
                  "{\"apiVersion\":1,\"ok\":true,\"psk\":\"%s\",\"serverId\":\"pixelos.tor\","

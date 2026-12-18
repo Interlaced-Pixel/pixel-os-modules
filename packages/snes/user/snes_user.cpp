@@ -941,14 +941,18 @@ void handle_http(const struct PixelUserHttpRequest *req) {
         /* Legacy EL0 body-based ROM load when POST /load has no slot= parameter. */
         if (!pxu_strcmp(sub, "/load") && !has_slot && req->body_len > 0) {
             char name[64];
-            size_t n = req->body_len < sizeof(name) - 1 ? req->body_len : sizeof(name) - 1;
-            pxu_memcpy(name, req->body, n);
-            name[n] = 0;
-            if (!load_rom_from_vfs(name)) {
+            if (req->body_len >= sizeof(name)) {
                 status = 400;
-                pxu_append(g_resp_buf, sizeof(g_resp_buf), &used, "{\"ok\":false,\"error\":\"rom_load_failed\"}");
+                pxu_append(g_resp_buf, sizeof(g_resp_buf), &used, "{\"ok\":false,\"error\":\"rom_name_too_long\"}");
             } else {
-                pxu_append(g_resp_buf, sizeof(g_resp_buf), &used, "{\"ok\":true,\"running\":true}");
+                pxu_memcpy(name, req->body, req->body_len);
+                name[req->body_len] = 0;
+                if (!load_rom_from_vfs(name)) {
+                    status = 400;
+                    pxu_append(g_resp_buf, sizeof(g_resp_buf), &used, "{\"ok\":false,\"error\":\"rom_load_failed\"}");
+                } else {
+                    pxu_append(g_resp_buf, sizeof(g_resp_buf), &used, "{\"ok\":true,\"running\":true}");
+                }
             }
         } else if (!g_running) {
             status = 409;
@@ -997,7 +1001,7 @@ int pixel_user_main(void) {
     }
 
     const char *prefix = "/api/v1/ext/snes";
-    (void)pxu_http_register(prefix, static_cast<uint32_t>(pxu_strlen(prefix)));
+    if (pxu_http_register(prefix, static_cast<uint32_t>(pxu_strlen(prefix))) < 0) return 1;
 
     struct PixelUserHttpRequest req;
     uint64_t next_frame_ms = pxu_clock_ms();

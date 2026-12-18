@@ -1,39 +1,45 @@
-name: Build Pixel OS Module Repository
+name: Verify Pixel OS Module Repository
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
       - 'packages/**'
-      - 'scripts/repo_build.cjs'
+      - 'prebuilt/**'
+      - 'index.json'
+      - 'index.conf'
+      - 'scripts/**'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  build-index:
-    runs-on: ubuntu-latest
+  verify-release:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      - name: Install AArch64 cross-compiler
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-
-      - name: Build prebuilt PXELF3 bundles and rebuild repo index
-        run: node scripts/repo_build.cjs --build-prebuilt --sdk-dir modules/sdk
-
-      - name: Commit updated prebuilt bundles and index files
+      - name: Verify published versions and bundles
         run: |
-          git config user.name "pixel-repo-bot"
-          git config user.email "bot@pixel-os.local"
-          git add prebuilt/*.pxelf3 index.json index.conf
-          if ls prebuilt/*.pxusr >/dev/null 2>&1; then git add prebuilt/*.pxusr; fi
-          git diff --cached --quiet || git commit -m "chore: rebuild prebuilt bundles and index"
-          git push
+          node <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const index = JSON.parse(fs.readFileSync('index.json', 'utf8'));
+          const lines = fs.readFileSync('index.conf', 'utf8').split(/\r?\n/);
+          const ids = fs.readdirSync('packages').filter(id => fs.statSync(`packages/${id}`).isDirectory()).sort();
+          if (index.packages.length !== ids.length) throw new Error('package count mismatch');
+          for (const id of ids) {
+            const manifest = JSON.parse(fs.readFileSync(`packages/${id}/manifest.json`, 'utf8'));
+            const entry = index.packages.find(p => p.id === id);
+            const bundle = fs.readFileSync(`prebuilt/${id}.pxusr`);
+            const hash = crypto.createHash('sha256').update(bundle).digest('hex');
+            const row = lines.find(line => line.startsWith(`pkg|${id}|`));
+            const fields = row ? row.split('|') : [];
+            if (!entry || entry.version !== manifest.version || entry.pxusr_bytes !== bundle.length ||
+                entry.pxusr_sha256 !== hash || fields[2] !== manifest.version || fields[10] !== hash ||
+                bundle.subarray(0, 8).toString('hex') !== '5058555352310000') {
+              throw new Error(`${id}: release metadata mismatch`);
+            }
+            console.log(`${id}@${manifest.version}: ${hash}`);
+          }
+          NODE
